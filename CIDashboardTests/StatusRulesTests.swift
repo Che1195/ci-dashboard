@@ -57,6 +57,68 @@ final class StatusRulesTests: XCTestCase {
         XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: true), .holding)
     }
 
+    // MARK: Log activity (ephemeral runners GitHub still calls offline)
+
+    private func utc(_ s: String) -> Date { ISO8601DateFormatter().date(from: s)! }
+
+    func testLatestActivityReadsRunnerLines() {
+        let listening = [
+            "2026-12-02 03:18:25Z: Listening for Jobs",
+            "2026-12-02 03:18:27Z: Running job: Firestore rules emulator",
+            "2026-12-02 03:23:15Z: Job Firestore rules emulator completed with result: Succeeded",
+            "√ Removed .runner",
+            "2026-12-02T03:23:18Z tt-ci-1: round ended (0)",
+            "√ Connected to GitHub",
+            "2026-12-02 03:23:38Z: Listening for Jobs",
+            "Current runner version: '2.338.2'",
+        ]
+        XCTAssertEqual(StatusRules.latestActivity(lines: listening),
+                       LogActivity(at: utc("2026-12-02T03:23:38Z"), busy: false))
+
+        let running = Array(listening.prefix(2))
+        XCTAssertEqual(StatusRules.latestActivity(lines: running),
+                       LogActivity(at: utc("2026-12-02T03:18:27Z"), busy: true))
+
+        let completed = Array(listening.prefix(3))
+        XCTAssertEqual(StatusRules.latestActivity(lines: completed),
+                       LogActivity(at: utc("2026-12-02T03:23:15Z"), busy: false))
+
+        XCTAssertNil(StatusRules.latestActivity(lines: ["√ Connected to GitHub", "Listening for Jobs", ""]))
+        XCTAssertNil(StatusRules.latestActivity(lines: ["2026-11-20T12:56:19 gha-loop[w2] waiting for a job"]))
+    }
+
+    func testFreshLogActivityCountsAsOnline() {
+        let at = utc("2026-12-02T03:25:18Z")
+        let idle = LogActivity(at: at, busy: false), busy = LogActivity(at: at, busy: true)
+        let soon = at.addingTimeInterval(5 * 60)
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil,
+                                               activity: idle, now: soon), .idle)
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil,
+                                               activity: busy, now: soon), .busy)
+        // Disabled but evidently running: show what it is doing, as an online disabled runner does.
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil, disabled: true,
+                                               activity: idle, now: soon), .idle)
+        // A hold still wins.
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: true,
+                                               activity: idle, now: soon), .holding)
+        // GitHub online still decides busy/idle.
+        XCTAssertEqual(StatusRules.runnerState(status: "online", busy: true, holding: nil,
+                                               activity: idle, now: soon), .busy)
+    }
+
+    func testStaleOrFutureLogActivityChangesNothing() {
+        let at = utc("2026-12-02T03:25:18Z")
+        let idle = LogActivity(at: at, busy: false)
+        let late = at.addingTimeInterval(StatusRules.logActivityWindow + 1)
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil,
+                                               activity: idle, now: late), .offline)
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil, disabled: true,
+                                               activity: idle, now: late), .disabled)
+        let wayBefore = at.addingTimeInterval(-10 * 60)
+        XCTAssertEqual(StatusRules.runnerState(status: "offline", busy: false, holding: nil,
+                                               activity: idle, now: wayBefore), .offline)
+    }
+
     // MARK: Holding
 
     func testHoldingUsesLatestMatchingLine() {

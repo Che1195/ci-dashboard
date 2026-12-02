@@ -21,12 +21,44 @@ enum StatusRules {
         return custom.isEmpty ? "self-hosted" : custom.joined(separator: " + ")
     }
 
+    /// How recent the runner's own log line must be to count as online. GitHub reports a newly registered runner
+    /// `offline` for about 5 minutes, and ephemeral runners re-register after every job, so for them GitHub's
+    /// `status` is usually stale; a log line this fresh is better evidence. Past this, GitHub's status has caught up.
+    static let logActivityWindow: TimeInterval = 6 * 60
+
     /// `disabled`: the user parked this runner on purpose, so being offline is expected. An online one still shows
-    /// what it is doing, and a hold still wins.
-    static func runnerState(status: String, busy: Bool, holding: Bool?, disabled: Bool = false) -> RunnerState {
+    /// what it is doing, and a hold still wins. `activity`: the runner's own log; a fresh line there counts as online
+    /// even while GitHub still says offline.
+    static func runnerState(status: String, busy: Bool, holding: Bool?, disabled: Bool = false,
+                            activity: LogActivity? = nil, now: Date = Date()) -> RunnerState {
         if holding == true { return .holding }
         if status == "online" { return busy ? .busy : .idle }
+        if let activity, isFresh(activity, now: now) { return activity.busy ? .busy : .idle }
         return disabled ? .disabled : .offline
+    }
+
+    /// Fresh = within the window, allowing a minute of clock skew for a log written on another machine.
+    static func isFresh(_ activity: LogActivity, now: Date) -> Bool {
+        let age = now.timeIntervalSince(activity.at)
+        return age < logActivityWindow && age > -60
+    }
+
+    /// The runner's own lines, as the GitHub Actions runner writes them: `2026-12-02 03:25:18Z: Listening for Jobs`.
+    private static let activityRegex = try! NSRegularExpression(
+        pattern: #"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})Z: (Listening for Jobs|Running job: |Job .* completed with result)"#)
+
+    /// The latest runner line saying it is listening, running a job or finished one. nil when there is none.
+    static func latestActivity(lines: [String]) -> LogActivity? {
+        let parser = ISO8601DateFormatter()
+        for line in lines.reversed() {
+            let range = NSRange(line.startIndex..., in: line)
+            guard let m = activityRegex.firstMatch(in: line, range: range),
+                  let day = Range(m.range(at: 1), in: line), let time = Range(m.range(at: 2), in: line),
+                  let what = Range(m.range(at: 3), in: line),
+                  let at = parser.date(from: "\(line[day])T\(line[time])Z") else { continue }
+            return LogActivity(at: at, busy: line[what].hasPrefix("Running job"))
+        }
+        return nil
     }
 
     /// Holding = the most recent line matching either pattern matches the hold pattern.
@@ -216,7 +248,8 @@ enum StatusRules {
                 rows.append(RunnerRow(
                     repo: snap.repo, name: r.name, os: r.os, labels: r.labels.map(\.name),
                     state: runnerState(status: r.status, busy: r.busy, holding: log?.holding,
-                                       disabled: disabled.contains(r.name.lowercased())),
+                                       disabled: disabled.contains(r.name.lowercased()),
+                                       activity: log?.activity, now: now),
                     currentJob: running.first { $0.runnerName == r.name }, log: log, lastSeen: now))
             }
             // With an incomplete list, only remembered runners whose log says they're holding are shown, so that alert
