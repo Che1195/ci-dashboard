@@ -87,6 +87,95 @@ final class StatusRulesTests: XCTestCase {
         XCTAssertNil(StatusRules.latestActivity(lines: ["2026-11-20T12:56:19 gha-loop[w2] waiting for a job"]))
     }
 
+    func testStopAfterActivityIsRecorded() {
+        let exited = [
+            "2026-12-02 03:18:27Z: Running job: Firestore rules emulator",
+            "2026-12-02 03:23:15Z: Job Firestore rules emulator completed with result: Succeeded",
+            "√ Removed .credentials",
+            "√ Removed .runner",
+            "Runner listener exit with 0 return code, stop the service, no retry needed.",
+            "Exiting runner...",
+        ]
+        XCTAssertEqual(StatusRules.latestActivity(lines: exited),
+                       LogActivity(at: utc("2026-12-02T03:23:15Z"), busy: false, stopped: true))
+        // Stopped mid-job: not busy any more.
+        XCTAssertEqual(StatusRules.latestActivity(lines: [exited[0], "Exiting runner..."]),
+                       LogActivity(at: utc("2026-12-02T03:18:27Z"), busy: false, stopped: true))
+        // Registered again: the new listening line wins.
+        XCTAssertEqual(StatusRules.latestActivity(lines: exited + ["2026-12-02 03:23:38Z: Listening for Jobs"]),
+                       LogActivity(at: utc("2026-12-02T03:23:38Z"), busy: false, stopped: false))
+    }
+
+    func testMalformedActivityLinesAreIgnored() {
+        for line in ["2026-12-02 03:25:18Z: Listening for Jobs failed",
+                     "2026-12-02 03:25:18Z: Job x completed with result",
+                     "2026-12-02 03:25:18Z: Running job: ",
+                     "2026-11-31 03:25:18Z: Listening for Jobs",
+                     "2026-12-02 25:00:00Z: Listening for Jobs",
+                     "x 2026-12-02 03:25:18Z: Listening for Jobs"] {
+            XCTAssertNil(StatusRules.latestActivity(lines: [line]), line)
+        }
+    }
+
+    func testActivityFreshnessBoundaries() {
+        let at = utc("2026-12-02T03:25:18Z")
+        let live = LogActivity(at: at, busy: false), stopped = LogActivity(at: at, busy: false, stopped: true)
+        let window = StatusRules.logActivityWindow, grace = StatusRules.restartGrace
+        XCTAssertTrue(StatusRules.isFresh(live, now: at.addingTimeInterval(window - 1)))
+        XCTAssertFalse(StatusRules.isFresh(live, now: at.addingTimeInterval(window)))
+        XCTAssertTrue(StatusRules.isFresh(stopped, now: at.addingTimeInterval(grace - 1)))
+        XCTAssertFalse(StatusRules.isFresh(stopped, now: at.addingTimeInterval(grace)))
+        XCTAssertTrue(StatusRules.isFresh(live, now: at.addingTimeInterval(-StatusRules.clockSkewAllowance + 1)))
+        XCTAssertFalse(StatusRules.isFresh(live, now: at.addingTimeInterval(-StatusRules.clockSkewAllowance)))
+    }
+
+    func testFreshLogActivityKeepsQueuedJobFromBeingStranded() {
+        var snap = RepoSnapshot(repo: "o/r")
+        snap.runners = [runner("vm-1", "offline", busy: false, labels: ["self-hosted", "Linux", "tt-web"])]
+        snap.runs = [(run: run(1, status: "queued"),
+                      jobs: [job(1, run: 1, "queued", labels: ["self-hosted", "tt-web"])])]
+        let fresh = ["vm-1": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                       activity: LogActivity(at: now.addingTimeInterval(-60), busy: false))]
+        let dash = StatusRules.build(snapshots: [snap], logs: fresh, seen: [], now: now)
+        XCTAssertEqual(dash.lanes.first?.runners.first?.state, .idle)
+        XCTAssertEqual(dash.lanes.first?.onlineCount, 1)
+        XCTAssertEqual(dash.queued.first?.stranded, false)
+
+        let stale = ["vm-1": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                       activity: LogActivity(at: now.addingTimeInterval(-7 * 60), busy: false))]
+        let later = StatusRules.build(snapshots: [snap], logs: stale, seen: [], now: now)
+        XCTAssertEqual(later.lanes.first?.runners.first?.state, .offline)
+        XCTAssertEqual(later.queued.first?.stranded, true)
+        XCTAssertEqual(later.overall.level, .red)
+
+        let stopped = ["vm-1": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                         activity: LogActivity(at: now.addingTimeInterval(-120), busy: false,
+                                                               stopped: true))]
+        XCTAssertEqual(StatusRules.build(snapshots: [snap], logs: stopped, seen: [], now: now)
+            .queued.first?.stranded, true)
+    }
+
+    func testLogActivityIgnoredForRunnerNameInTwoRepos() {
+        var a = RepoSnapshot(repo: "o/a"), b = RepoSnapshot(repo: "o/b")
+        a.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]
+        b.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]
+        let logs = ["builder": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                         activity: LogActivity(at: now.addingTimeInterval(-60), busy: false))]
+        let dash = StatusRules.build(snapshots: [a, b], logs: logs, seen: [], now: now)
+        XCTAssertEqual(dash.lanes.flatMap(\.runners).map(\.state), [.offline, .offline])
+    }
+
+    func testLogReaderReportsActivityFromLocalFile() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ci-activity-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try "√ Connected to GitHub\n2026-12-02 03:25:18Z: Listening for Jobs\n".write(to: url, atomically: true, encoding: .utf8)
+        var source = LogSource()
+        source.runnerName = "vm-1"
+        source.path = url.path
+        let status = await LogReader.read(source, runner: ProcessRunner())
+        XCTAssertEqual(status.activity, LogActivity(at: utc("2026-12-02T03:25:18Z"), busy: false))
+    }
+
     func testFreshLogActivityCountsAsOnline() {
         let at = utc("2026-12-02T03:25:18Z")
         let idle = LogActivity(at: at, busy: false), busy = LogActivity(at: at, busy: true)

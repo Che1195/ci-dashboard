@@ -46,13 +46,22 @@ local file or runs `ssh <host> tail -n <N> <path>`. A unit test checks that ever
 | Runner | When |
 |---|---|
 | Holding | log source says holding (wins over everything). Only whole lines are matched: a last line the writer hasn't finished (no newline yet) is left for the next read, and everything matched in a local file comes from one read of it; if the file shrinks while it is being read (truncated or rewritten), that read counts as failed. A hold stays until the log shows a clear line: a failed or timed-out read, or a marker scrolled out of the last 200 lines, keeps it, with a note saying when it was last confirmed. Editing settings can't end or start a hold by itself: a read counts only for a log source that is still exactly as it was when the read started (runner name, host, path, both patterns), any other runner's hold stays as it was, and a hold is dropped for having no log source only once no row names its runner. Holds are saved, so a relaunch keeps them and shows them at once, before the first refresh; logs are read even when `gh` is missing or GitHub is unreachable |
-| Busy | `status == online && busy` |
-| Idle | `status == online && !busy` |
-| Offline | `status == offline` (orange) |
+| Busy | `status == online && busy`, or GitHub says offline but the runner's own log (see *Log activity* below) last says `Running job` and is fresh |
+| Idle | `status == online && !busy`, or GitHub says offline but the runner's own log last says `Listening for Jobs` or a job completed, and is fresh |
+| Offline | `status == offline` and no fresh log activity (orange) |
 | Disabled | offline, and marked *disabled on purpose* (right-click the row); grey. Online or holding wins over it. Marks are saved by runner name, ignoring case |
 | Not registered | seen in the last 24 h, absent now |
 
-Overall (menu-bar icon):
+
+**Log activity** (CHE-1561): GitHub reports a newly registered runner `offline` for about 5 minutes, and ephemeral
+runners register again after every job, so GitHub's `status` alone shows working runners as Offline. For a runner with
+a log source, the latest of the runner's own lines `YYYY-MM-DD HH:MM:SSZ: Listening for Jobs`, `…: Running job: …` or
+`…: Job … completed with result: …` counts as online while it is under 6 minutes old (a line up to 60 s in the future,
+from clock skew, counts too). If the runner logged stopping after it (`Exiting runner`, `Runner listener exit`,
+`Removed .runner`), it counts for 90 s only, enough to register again. A hold still wins, GitHub `online` decides as
+before, and a runner name that more than one watched repo lists gets no log activity, since log sources are keyed by
+name.
+
 - **Red:** any runner holding (including one whose log says holding but no runner list shows), any job queued over 10 min, or a queued self-hosted job that no online runner in its
   repo can take (a runner can take a job when it carries every label the job asks for, ignoring case). A job counts as
   self-hosted when it asks for `self-hosted` or for labels a known self-hosted runner carries.

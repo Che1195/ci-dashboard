@@ -141,6 +141,8 @@ struct LogActivity: Sendable, Equatable {
     let at: Date
     /// A job started and hasn't logged completing.
     let busy: Bool
+    /// The runner logged stopping after this line (an ephemeral runner exits after each job, then starts again).
+    var stopped: Bool = false
 }
 
 struct RunnerRow: Identifiable, Sendable, Equatable {
