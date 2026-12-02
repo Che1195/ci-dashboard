@@ -155,6 +155,58 @@ final class StatusRulesTests: XCTestCase {
             .queued.first?.stranded, true)
     }
 
+    func testRunnerBetweenEphemeralRegistrationsStaysOnlineFromItsLog() {
+        var snap = RepoSnapshot(repo: "o/r")
+        snap.runners = []
+        snap.runs = [(run: run(1, status: "queued"),
+                      jobs: [job(1, run: 1, "queued", labels: ["self-hosted", "tt-web"])])]
+        let seen = [SeenRunner(repo: "o/r", name: "vm-1", labels: ["self-hosted", "Linux", "tt-web"], os: "Linux",
+                               lastSeen: now.addingTimeInterval(-30))]
+        func dash(_ activity: LogActivity) -> Dashboard {
+            StatusRules.build(snapshots: [snap],
+                              logs: ["vm-1": LogStatus(holding: nil, lastLine: nil, error: nil, activity: activity)],
+                              seen: seen, now: now)
+        }
+        // Just exited after a job, registering again.
+        let gap = dash(LogActivity(at: now.addingTimeInterval(-20), busy: false, stopped: true))
+        XCTAssertEqual(gap.lanes.first?.runners.first?.state, .idle)
+        XCTAssertEqual(gap.queued.first?.stranded, false)
+        // Stayed stopped past the restart grace.
+        let gone = dash(LogActivity(at: now.addingTimeInterval(-120), busy: false, stopped: true))
+        XCTAssertEqual(gone.lanes.first?.runners.first?.state, .notRegistered)
+        XCTAssertEqual(gone.queued.first?.stranded, true)
+    }
+
+    func testRememberedRunnerInAnotherRepoMakesNameShared() {
+        var a = RepoSnapshot(repo: "o/a"), b = RepoSnapshot(repo: "o/b")
+        a.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]
+        b.runners = []
+        let seen = [SeenRunner(repo: "o/b", name: "builder", labels: ["self-hosted", "tt-web"], os: "Linux",
+                               lastSeen: now.addingTimeInterval(-30))]
+        let logs = ["builder": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                         activity: LogActivity(at: now.addingTimeInterval(-10), busy: false))]
+        let dash = StatusRules.build(snapshots: [a, b], logs: logs, seen: seen, now: now)
+        XCTAssertEqual(Set(dash.lanes.flatMap(\.runners).map(\.state)), [.offline, .notRegistered])
+    }
+
+    func testActivityLinesMatchOnlyWholeRunnerMessages() {
+        for line in ["2026-12-02 03:25:18Z: Job x completed with result: Bogus",
+                     "2026-12-02 03:25:18Z: Job x completed with result: Succeeded - verification pending"] {
+            XCTAssertNil(StatusRules.latestActivity(lines: [line]), line)
+        }
+        XCTAssertEqual(StatusRules.latestActivity(lines: ["2026-12-02 03:25:18Z: Job x completed with result: Failed"]),
+                       LogActivity(at: utc("2026-12-02T03:25:18Z"), busy: false))
+        XCTAssertEqual(StatusRules.latestActivity(lines: ["2026-12-02 03:25:18Z: Listening for Jobs\r"]),
+                       LogActivity(at: utc("2026-12-02T03:25:18Z"), busy: false))
+        // Lookalikes of the stop messages are not stops.
+        let running = "2026-12-02 03:25:18Z: Running job: Unit tests"
+        for line in ["Runner listener exit-code monitoring enabled", "Exiting runner cleanup hook", "Removed .runner.bak"] {
+            XCTAssertEqual(StatusRules.latestActivity(lines: [running, line]),
+                           LogActivity(at: utc("2026-12-02T03:25:18Z"), busy: true), line)
+        }
+        XCTAssertEqual(StatusRules.latestActivity(lines: [running, "Exiting runner...\r"])?.stopped, true)
+    }
+
     func testLogActivityIgnoredForRunnerNameInTwoRepos() {
         var a = RepoSnapshot(repo: "o/a"), b = RepoSnapshot(repo: "o/b")
         a.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]

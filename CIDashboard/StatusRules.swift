@@ -50,10 +50,10 @@ enum StatusRules {
 
     /// The runner's own lines, as the GitHub Actions runner writes them: `2026-12-02 03:25:18Z: Listening for Jobs`.
     private static let activityRegex = try! NSRegularExpression(
-        pattern: #"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})Z: (Listening for Jobs\s*$|Running job: \S|Job .+ completed with result: \w+)"#)
+        pattern: #"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})Z: (Listening for Jobs\s*$|Running job: \S|Job .+ completed with result: (?:Succeeded|SucceededWithIssues|Failed|Canceled|Skipped|Abandoned)\s*$)"#)
     /// The runner saying it stopped. These lines carry no timestamp.
     private static let stopRegex = try! NSRegularExpression(
-        pattern: #"^\W*(Exiting runner|Runner listener exit|Removed \.runner\s*$)"#)
+        pattern: #"^\W*(Exiting runner\.\.\.\s*$|Runner listener exit with \d+ return code|Removed \.runner\s*$)"#)
 
     /// The latest runner line saying it is listening, running a job or finished one, and whether the runner logged
     /// stopping after it. nil when there is none.
@@ -220,9 +220,17 @@ enum StatusRules {
         var dash = Dashboard()
         dash.repoErrors = snapshots.compactMap(\.error)
 
-        // Runner names that more than one watched repo lists.
-        let sharedNames = Set(Dictionary(grouping: snapshots.flatMap { Set($0.runners.map(\.name)) }, by: { $0 })
-            .filter { $0.value.count > 1 }.keys)
+        // Runner names that more than one watched repo has, live or remembered. Remembered runners count so that a
+        // runner between ephemeral registrations, or a repo whose runner list failed to load, can't hide a clash.
+        var reposByName: [String: Set<String>] = [:]
+        for snap in snapshots {
+            let repo = snap.repo.lowercased()
+            for r in snap.runners { reposByName[r.name, default: []].insert(repo) }
+        }
+        for s in seen where now.timeIntervalSince(s.lastSeen) < rememberRunnersFor {
+            reposByName[s.name, default: []].insert(s.repo.lowercased())
+        }
+        let sharedNames = Set(reposByName.filter { $0.value.count > 1 }.keys)
 
         for snap in snapshots {
             var running: [JobInfo] = []
@@ -279,10 +287,16 @@ enum StatusRules {
                     && now.timeIntervalSince(s.lastSeen) < rememberRunnersFor
                     && (listComplete || logs[s.name]?.holding == true) {
                     let log = logs[s.name]
+                    // An ephemeral runner is missing from the list for a few seconds while it registers again; its
+                    // fresh log keeps it online meanwhile.
+                    var state: RunnerState = log?.holding == true ? .holding : .notRegistered
+                    if state == .notRegistered, !sharedNames.contains(s.name), let activity = log?.activity,
+                       isFresh(activity, now: now) {
+                        state = activity.busy ? .busy : .idle
+                    }
                     rows.append(RunnerRow(
-                        repo: snap.repo, name: s.name, os: s.os, labels: s.labels,
-                        state: log?.holding == true ? .holding : .notRegistered,
-                        currentJob: nil, log: log, lastSeen: s.lastSeen))
+                        repo: snap.repo, name: s.name, os: s.os, labels: s.labels, state: state,
+                        currentJob: running.first { $0.runnerName == s.name }, log: log, lastSeen: s.lastSeen))
                 }
             }
 
