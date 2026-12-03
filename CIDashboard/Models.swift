@@ -132,6 +132,17 @@ struct LogStatus: Sendable, Equatable {
     var holding: Bool?
     var lastLine: String?
     var error: String?
+    /// The runner's own latest "Listening for Jobs", "Running job" or "completed" line, when the log has one.
+    var activity: LogActivity? = nil
+}
+
+/// What the runner's own log last said it was doing, and when (its UTC timestamp).
+struct LogActivity: Sendable, Equatable {
+    let at: Date
+    /// A job started and hasn't logged completing.
+    let busy: Bool
+    /// The runner logged stopping after this line (an ephemeral runner exits after each job, then starts again).
+    var stopped: Bool = false
 }
 
 struct RunnerRow: Identifiable, Sendable, Equatable {

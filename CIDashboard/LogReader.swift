@@ -87,7 +87,8 @@ enum LogReader {
         // The lines read are the file's latest whole lines, so the latest marker among them is decisive even if the
         // read stopped short of 200 lines. Only "no marker found" is uncertain then: say so on the row.
         let note = (!result.complete && holding == nil) ? "only part of the last \(lineCount) lines could be read" : nil
-        return LogStatus(holding: holding, lastLine: nonEmpty.last.map { String($0.prefix(160)) }, error: note)
+        return LogStatus(holding: holding, lastLine: nonEmpty.last.map { String($0.prefix(160)) }, error: note,
+                         activity: StatusRules.latestActivity(lines: nonEmpty))
     }
 
     struct TailResult: Sendable {
