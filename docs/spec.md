@@ -40,7 +40,8 @@ local file or runs `ssh <host> tail -n <N> <path>`. A unit test checks that ever
   own ssh config (for example a `ProxyCommand`) still applies, as for any `ssh` you run. Local paths must be regular
   files and are opened without blocking. Log reads that fail show "log unreadable" and never change other status.
 - **Ephemeral runners** (they vanish from the API between jobs): runners seen in the last 24 h but missing now show as
-  *not registered*, greyed, with "last seen", instead of disappearing.
+  *not registered*, greyed, with "last seen", instead of disappearing, unless their own log shows fresh activity
+  (see *Log activity* below), which keeps them Busy or Idle while they register again.
 
 ## Status rules
 | Runner | When |
@@ -52,16 +53,18 @@ local file or runs `ssh <host> tail -n <N> <path>`. A unit test checks that ever
 | Disabled | offline, and marked *disabled on purpose* (right-click the row); grey. Online or holding wins over it. Marks are saved by runner name, ignoring case |
 | Not registered | seen in the last 24 h, absent now, and no fresh log activity |
 
-
 **Log activity** (CHE-1561): GitHub reports a newly registered runner `offline` for about 5 minutes, and ephemeral
 runners register again after every job, so GitHub's `status` alone shows working runners as Offline. For a runner with
 a log source, the latest of the runner's own lines `YYYY-MM-DD HH:MM:SSZ: Listening for Jobs`, `…: Running job: …` or
 `…: Job … completed with result: <Succeeded|SucceededWithIssues|Failed|Canceled|Skipped|Abandoned>` counts as online
 while it is under 6 minutes old (a line less than 60 s in the future, from clock skew, counts too). If the runner
-logged stopping after it (`Exiting runner...`, `Runner listener exit with N return code`, `√ Removed .runner`), it
+logged stopping after it (whole lines `Exiting runner...`, `Runner listener exit with N return code[, stop the service, no retry needed.]`, `√ Removed .runner`), it
 counts for 90 s only, as Idle, enough to register again. A hold still wins, GitHub `online` decides as
-before, and a runner name that more than one watched repo has (live or remembered) gets no log activity, since log sources
-are keyed by name.
+before, and a runner name that more than one watched repo has (live, or remembered from a watched repo) gets no log
+activity, since log sources are keyed by name. A remembered runner's row shows GitHub's running job for its name only
+while its log says Busy.
+
+Overall (menu-bar icon):
 
 - **Red:** any runner holding (including one whose log says holding but no runner list shows), any job queued over 10 min, or a queued self-hosted job that no online runner in its
   repo can take (a runner can take a job when it carries every label the job asks for, ignoring case). A job counts as
@@ -76,7 +79,8 @@ are keyed by name.
   `…status=pending…` (held by a concurrency group), `…status=requested…`
 - `GET /repos/{r}/actions/runs/{id}/jobs?per_page=100` for each queued or in-progress run
 Each part is fetched on its own: a failed part is named in an orange reason and the parts that loaded still show.
-Remembered runners show as *not registered* only when the runner list loaded in full. Jobs are fetched six runs at a
+Remembered runners show as *not registered* only when the runner list loaded in full; with a failed or partial list,
+only those whose log says holding, or shows fresh activity, show. Jobs are fetched six runs at a
 time. About 7 + N calls per repo per refresh; at 30 s with one busy repo, roughly 1,000 calls/hour of the 5,000-hour limit.
 Rate-limit remaining is shown in the footer.
 

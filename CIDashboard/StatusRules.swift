@@ -50,10 +50,10 @@ enum StatusRules {
 
     /// The runner's own lines, as the GitHub Actions runner writes them: `2026-12-02 03:25:18Z: Listening for Jobs`.
     private static let activityRegex = try! NSRegularExpression(
-        pattern: #"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})Z: (Listening for Jobs\s*$|Running job: \S|Job .+ completed with result: (?:Succeeded|SucceededWithIssues|Failed|Canceled|Skipped|Abandoned)\s*$)"#)
+        pattern: #"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})Z: (?:Listening for Jobs\s*$|(Running job): \S|Job .+ completed with result: (?:Succeeded|SucceededWithIssues|Failed|Canceled|Skipped|Abandoned)\s*$)"#)
     /// The runner saying it stopped. These lines carry no timestamp.
     private static let stopRegex = try! NSRegularExpression(
-        pattern: #"^\W*(Exiting runner\.\.\.\s*$|Runner listener exit with \d+ return code|Removed \.runner\s*$)"#)
+        pattern: #"^\W*(Exiting runner\.\.\.\s*$|Runner listener exit with \d+ return code(?:, stop the service, no retry needed\.|\.)?\s*$|Removed \.runner\s*$)"#)
 
     /// The latest runner line saying it is listening, running a job or finished one, and whether the runner logged
     /// stopping after it. nil when there is none.
@@ -63,13 +63,15 @@ enum StatusRules {
             let range = NSRange(line.startIndex..., in: line)
             if stopRegex.firstMatch(in: line, range: range) != nil { stopped = true; continue }
             guard let m = activityRegex.firstMatch(in: line, range: range),
-                  let day = Range(m.range(at: 1), in: line), let time = Range(m.range(at: 2), in: line),
-                  let what = Range(m.range(at: 3), in: line) else { continue }
+                  let day = Range(m.range(at: 1), in: line), let time = Range(m.range(at: 2), in: line)
+            else { continue }
+            // Group 3 is only the `Running job` marker, so a job name of any characters can't affect the match.
+            let running = m.range(at: 3).location != NSNotFound
             let stamp = "\(line[day])T\(line[time])Z"
             let parser = ISO8601DateFormatter()
             // Strict: a date the formatter would roll over (2026-11-31 to December 1) isn't the runner's.
             guard let at = parser.date(from: stamp), parser.string(from: at) == stamp else { continue }
-            return LogActivity(at: at, busy: !stopped && line[what].hasPrefix("Running job"), stopped: stopped)
+            return LogActivity(at: at, busy: !stopped && running, stopped: stopped)
         }
         return nil
     }
@@ -220,14 +222,15 @@ enum StatusRules {
         var dash = Dashboard()
         dash.repoErrors = snapshots.compactMap(\.error)
 
-        // Runner names that more than one watched repo has, live or remembered. Remembered runners count so that a
+        // Runner names that more than one watched repo has, live or remembered (remembered from a watched repo only). Remembered runners count so that a
         // runner between ephemeral registrations, or a repo whose runner list failed to load, can't hide a clash.
         var reposByName: [String: Set<String>] = [:]
         for snap in snapshots {
             let repo = snap.repo.lowercased()
             for r in snap.runners { reposByName[r.name, default: []].insert(repo) }
         }
-        for s in seen where now.timeIntervalSince(s.lastSeen) < rememberRunnersFor {
+        let watched = Set(snapshots.map { $0.repo.lowercased() })
+        for s in seen where now.timeIntervalSince(s.lastSeen) < rememberRunnersFor && watched.contains(s.repo.lowercased()) {
             reposByName[s.name, default: []].insert(s.repo.lowercased())
         }
         let sharedNames = Set(reposByName.filter { $0.value.count > 1 }.keys)
@@ -279,25 +282,25 @@ enum StatusRules {
                                        activity: sharedNames.contains(r.name) ? nil : log?.activity, now: now),
                     currentJob: running.first { $0.runnerName == r.name }, log: log, lastSeen: now))
             }
-            // With an incomplete list, only remembered runners whose log says they're holding are shown, so that alert
-            // survives a failed GitHub read.
+            // With an incomplete list, only remembered runners whose own log says they're holding or alive are shown,
+            // so a failed or partial GitHub read neither hides them nor shows them as gone.
             let listComplete = snap.runnersOK && snap.runnersComplete
-            do {
-                for s in seen where s.repo.lowercased() == snap.repo.lowercased() && !liveNames.contains(s.name)
-                    && now.timeIntervalSince(s.lastSeen) < rememberRunnersFor
-                    && (listComplete || logs[s.name]?.holding == true) {
-                    let log = logs[s.name]
-                    // An ephemeral runner is missing from the list for a few seconds while it registers again; its
-                    // fresh log keeps it online meanwhile.
-                    var state: RunnerState = log?.holding == true ? .holding : .notRegistered
-                    if state == .notRegistered, !sharedNames.contains(s.name), let activity = log?.activity,
-                       isFresh(activity, now: now) {
-                        state = activity.busy ? .busy : .idle
-                    }
-                    rows.append(RunnerRow(
-                        repo: snap.repo, name: s.name, os: s.os, labels: s.labels, state: state,
-                        currentJob: running.first { $0.runnerName == s.name }, log: log, lastSeen: s.lastSeen))
+            for s in seen where s.repo.lowercased() == snap.repo.lowercased() && !liveNames.contains(s.name)
+                && now.timeIntervalSince(s.lastSeen) < rememberRunnersFor {
+                let log = logs[s.name]
+                // An ephemeral runner is missing from the list for a few seconds while it registers again; its fresh
+                // log keeps it online meanwhile.
+                var state: RunnerState = log?.holding == true ? .holding : .notRegistered
+                if state == .notRegistered, !sharedNames.contains(s.name), let activity = log?.activity,
+                   isFresh(activity, now: now) {
+                    state = activity.busy ? .busy : .idle
                 }
+                guard listComplete || state != .notRegistered else { continue }
+                rows.append(RunnerRow(
+                    repo: snap.repo, name: s.name, os: s.os, labels: s.labels, state: state,
+                    // Only a runner its log says is running a job shows GitHub's running job for its name.
+                    currentJob: state == .busy ? running.first { $0.runnerName == s.name } : nil,
+                    log: log, lastSeen: s.lastSeen))
             }
 
             // A job is self-hosted if it asks for it, or a known self-hosted runner here (live or remembered) has every

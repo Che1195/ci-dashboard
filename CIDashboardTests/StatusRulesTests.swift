@@ -207,6 +207,66 @@ final class StatusRulesTests: XCTestCase {
         XCTAssertEqual(StatusRules.latestActivity(lines: [running, "Exiting runner...\r"])?.stopped, true)
     }
 
+    func testStopLinesMatchOnlyWholeRunnerMessages() {
+        let listening = "2026-12-02 03:25:18Z: Listening for Jobs"
+        for stop in ["Runner listener exit with 0 return code, stop the service, no retry needed.",
+                     "Runner listener exit with 1 return code"] {
+            XCTAssertEqual(StatusRules.latestActivity(lines: [listening, stop])?.stopped, true, stop)
+        }
+        for notStop in ["Runner listener exit with 0 return code but a wrapper restarts it",
+                        "echo Exiting runner... in a job step"] {
+            XCTAssertEqual(StatusRules.latestActivity(lines: [listening, notStop])?.stopped, false, notStop)
+        }
+    }
+
+    func testRunningJobWithEmojiNameIsBusy() {
+        for name in ["👩‍👩‍👧 build", "🧪", "é tests"] {
+            XCTAssertEqual(StatusRules.latestActivity(lines: ["2026-12-02 03:25:18Z: Running job: \(name)"]),
+                           LogActivity(at: utc("2026-12-02T03:25:18Z"), busy: true), name)
+        }
+    }
+
+    func testIncompleteRunnerListStillShowsRememberedRunnerWithFreshLog() {
+        var snap = RepoSnapshot(repo: "o/r")
+        snap.runners = [runner("a", "online", busy: false, labels: ["self-hosted", "x"])]
+        snap.runnersComplete = false
+        let seen = [SeenRunner(repo: "o/r", name: "b", labels: ["self-hosted", "x"], os: nil, lastSeen: now),
+                    SeenRunner(repo: "o/r", name: "c", labels: ["self-hosted", "x"], os: nil, lastSeen: now)]
+        let logs = ["b": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                   activity: LogActivity(at: now.addingTimeInterval(-10), busy: true))]
+        let rows = StatusRules.build(snapshots: [snap], logs: logs, seen: seen, now: now).lanes.flatMap(\.runners)
+        XCTAssertEqual(Set(rows.map(\.name)), ["a", "b"])
+        XCTAssertEqual(rows.first { $0.name == "b" }?.state, .busy)
+    }
+
+    func testRememberedRowShowsRunningJobOnlyWhenBusy() {
+        var snap = RepoSnapshot(repo: "o/r")
+        snap.runners = []
+        snap.runs = [(run: run(1, status: "in_progress"),
+                      jobs: [job(1, run: 1, "in_progress", labels: ["self-hosted", "x"], runner: "vm")])]
+        let seen = [SeenRunner(repo: "o/r", name: "vm", labels: ["self-hosted", "x"], os: nil,
+                               lastSeen: now.addingTimeInterval(-30))]
+        func row(_ activity: LogActivity?) -> RunnerRow? {
+            StatusRules.build(snapshots: [snap],
+                              logs: ["vm": LogStatus(holding: nil, lastLine: nil, error: nil, activity: activity)],
+                              seen: seen, now: now).lanes.flatMap(\.runners).first
+        }
+        XCTAssertNotNil(row(LogActivity(at: now.addingTimeInterval(-10), busy: true))?.currentJob)
+        XCTAssertNil(row(LogActivity(at: now.addingTimeInterval(-10), busy: false))?.currentJob)
+        XCTAssertNil(row(nil)?.currentJob)
+    }
+
+    func testRememberedRunnerFromUnwatchedRepoDoesNotMakeNameShared() {
+        var a = RepoSnapshot(repo: "o/a")
+        a.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]
+        let seen = [SeenRunner(repo: "o/gone", name: "builder", labels: ["self-hosted", "tt-web"], os: "Linux",
+                               lastSeen: now.addingTimeInterval(-30))]
+        let logs = ["builder": LogStatus(holding: nil, lastLine: nil, error: nil,
+                                         activity: LogActivity(at: now.addingTimeInterval(-10), busy: false))]
+        let dash = StatusRules.build(snapshots: [a], logs: logs, seen: seen, now: now)
+        XCTAssertEqual(dash.lanes.flatMap(\.runners).map(\.state), [.idle])
+    }
+
     func testLogActivityIgnoredForRunnerNameInTwoRepos() {
         var a = RepoSnapshot(repo: "o/a"), b = RepoSnapshot(repo: "o/b")
         a.runners = [runner("builder", "offline", busy: false, labels: ["self-hosted", "tt-web"])]
