@@ -147,6 +147,8 @@ final class FleetTests: XCTestCase {
 
     func testTelemetrySSHIsHardenedAndFixed() {
         let args = TelemetryReader.sshArguments(host: "ches-mac-mini.local")
+        // No config file first, so a `Match exec` in ~/.ssh/config never runs.
+        XCTAssertEqual(Array(args.prefix(2)), ["-F", "/dev/null"])
         for option in ["BatchMode=yes", "ConnectTimeout=3", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes",
                        "PermitLocalCommand=no", "ForwardAgent=no", "ControlMaster=no"] {
             XCTAssertTrue(args.contains(option), option)

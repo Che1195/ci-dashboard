@@ -87,17 +87,25 @@ Rate-limit remaining is shown in the footer.
   **Recent runs**: the 10 most recently *created* finished runs across repos, newest first (GitHub's own `created_at`
   order, so a long run that finished late can sit below a newer short one). Informational only: a failed past run
   never changes the dot or alerts. Fetched on its own, outside the refresh: a slow history fetch never holds up the
-  live dashboard, and a settings change or a newer fetch cancels it, so an older answer is never shown.
+  live dashboard, and a settings change or a newer fetch cancels it, so an older answer is never shown. Cancelling
+  it also ends its `gh` processes (SIGTERM, then SIGKILL after 2 s): cancelling the Swift task that awaits any
+  command the app runs ends that command. When the watched repos change, runs of repos no longer watched (and any
+  Recent runs error) leave the list at once, before the replacement fetch answers.
 
 ## Fleet telemetry (v1.2)
 Settings hold `hosts` (name, role, SSH target, runner prefixes, CI disk floor GB); a settings.v1 without `hosts`
 decodes to the three defaults, and an empty list stays empty. A runner belongs to the Mac with the longest
 case-insensitive matching name prefix; unmatched runners show under *Other runners*.
 - This Mac (empty SSH target): native Mach/`statfs`/`ProcessInfo`/IOHID reads.
-- Other Macs: one fixed read-only command over `ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes`
-  with the same hardening as log reading, plus `UpdateHostKeys=no` and `CheckHostIP=no` (known_hosts is never
-  written) and `KnownHostsCommand=none`, `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no` (no
-  command from ssh_config runs on a poll); aliases, users and keys from `~/.ssh/config` still apply. The target is
+- Other Macs: one fixed read-only command over
+  `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes`. `-F /dev/null` comes first,
+  so ssh reads no config file at all (neither `~/.ssh/config` nor the system-wide one) and nothing in one can
+  execute on a poll: a `Match exec` hook runs while ssh parses the file, which no `-o` option can stop. The same
+  hardening as log reading stays on top, plus `UpdateHostKeys=no` and `CheckHostIP=no` (known_hosts is never
+  written) and `KnownHostsCommand=none`, `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no`. So
+  aliases, users, ports and keys set in `~/.ssh/config` do not apply to telemetry: enter the target as `user@host`,
+  or an IP address or hostname, directly, with a key that is a default identity file (`~/.ssh/id_ed25519` and the
+  like) or already in the ssh agent, and the host key in `~/.ssh/known_hosts`. The target is
   validated first. Hosts sharing one SSH target (or two entries for this Mac) are read once per poll. Python (CPU %, die °C) runs only when
   `xcode-select -p` succeeds, so nothing ever prompts to install. Zero sudo.
 - All Macs concurrently (ssh limit `sshTimeout` = 4 s; each read answers within `deadline` = 9 s, else counts as
@@ -197,3 +205,5 @@ These assume the setup the app is built for: your own Macs as runner hosts, and 
    queue and running jobs (cross-checked against `gh api` at the same moment).
 3. Screenshots of the popover/window and Settings saved with the PR.
 4. No hostnames, log paths, repo names or tokens in committed code (defaults are empty; settings live in UserDefaults).
+   One exception since v1.2: the default fleet in `HostConfig.defaults` names two SSH targets (`10.10.10.2` and
+   `ches-mac-mini.local`), which Settings → Macs can change or remove.

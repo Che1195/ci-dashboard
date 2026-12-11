@@ -18,6 +18,7 @@ final class Pass2FixTests: XCTestCase {
                          "PermitLocalCommand=no", "UpdateHostKeys=no", "StrictHostKeyChecking=yes", "BatchMode=yes"] {
             XCTAssertTrue(options.contains(required), "missing -o \(required)")
         }
+        XCTAssertEqual(Array(args.prefix(2)), ["-F", "/dev/null"], "no ssh config file is read at all")
         XCTAssertEqual(Array(args.suffix(4)), ["-T", "--", "mini.local", TelemetryReader.remoteScript])
     }
 
@@ -201,7 +202,7 @@ final class HostStripWidthTests: XCTestCase {
     private var states: [(String, HostStatus)] {
         let full = HostTelemetry(at: now, cores: 32, cpuPercent: 100, load1: 40, memTotalBytes: 512_000_000_000,
                                  memUsedBytes: 511_000_000_000, diskFreeBytes: 500_000_000_000,
-                                 diskTotalBytes: 8_000_000_000_000, thermal: .nominal, dieAvgC: 70, diePeakC: 88)
+                                 diskTotalBytes: 8_000_000_000_000, thermal: .nominal, dieAvgC: 58, diePeakC: 62)
         var disk = full
         disk.diskFreeBytes = 101_000_000_000
         var hot = full
@@ -223,6 +224,20 @@ final class HostStripWidthTests: XCTestCase {
         let host = NSHostingView(rootView: view.fixedSize())
         host.layoutSubtreeIfNeeded()
         return host.fittingSize.width
+    }
+
+    /// The fixture must show what its names say: "healthy" with no pill and the temperature column, "disk only"
+    /// with the disk pill next to the temperature column (the widest row of metrics plus a pill).
+    func testFixtureStatesAreWhatTheirNamesSay() throws {
+        let byName = Dictionary(uniqueKeysWithValues: states)
+        let healthy = try XCTUnwrap(byName["healthy"]), disk = try XCTUnwrap(byName["disk only"])
+        XCTAssertLessThan(try XCTUnwrap(healthy.telemetry?.diePeakC), FleetRules.thermalWarnC)
+        XCTAssertTrue(HostText.warnings(healthy).isEmpty)
+        XCTAssertTrue(HostText.warnings(healthy, compact: true).isEmpty)
+        XCTAssertNil(HostText.thermalWarning(healthy))
+        XCTAssertEqual(HostText.warnings(disk, compact: true).map(\.text), ["101 GB"])
+        XCTAssertNil(HostText.thermalWarning(disk), "the temperature column shows beside the disk pill")
+        XCTAssertNotNil(HostText.thermalWarning(try XCTUnwrap(byName["thermal only"])))
     }
 
     func testHostStripsFitInEveryState() {

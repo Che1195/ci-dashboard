@@ -7,7 +7,8 @@ import Foundation
 struct HostConfig: Codable, Hashable, Identifiable, Sendable {
     var id = UUID()
     var name = ""
-    /// Empty = this Mac; otherwise an SSH host (as in ~/.ssh/config, or user@host).
+    /// Empty = this Mac; otherwise an SSH target: `user@host`, a hostname or an address (never a ~/.ssh/config
+    /// alias: telemetry runs ssh with `-F /dev/null`).
     var host = ""
     var runnerPrefixes: [String] = []
     /// Free space on `/` under this many GB (10^9 bytes) raises an alert.
@@ -55,6 +56,13 @@ struct HostConfig: Codable, Hashable, Identifiable, Sendable {
     }
 
     static func prefixesText(_ prefixes: [String]) -> String { prefixes.joined(separator: ", ") }
+
+    /// Whether the Settings editor holds something Save or Revert would change: a draft that differs from the
+    /// saved host, or prefix text that isn't how the saved prefixes are written. The text counts on its own
+    /// because a trailing comma changes what is typed but not the list ("a," is still ["a"]).
+    static func isEdited(draft: HostConfig, saved: HostConfig, prefixesText text: String) -> Bool {
+        draft != saved || text != prefixesText(saved.runnerPrefixes)
+    }
 
     func cleaned() -> HostConfig {
         var c = self
@@ -250,8 +258,13 @@ enum TelemetryParser {
                 if let n = Int(value), (0...100).contains(n) { t.memFreePercent = n; recognised = true }
             case "load":
                 // `{ 3.22 4.92 7.83 }`
-                let nums = value.split(whereSeparator: { $0 == " " || $0 == "{" || $0 == "}" }).compactMap { Double($0) }
-                if let first = nums.first, first.isFinite, first >= 0 { t.load1 = first; recognised = true }
+                // Only the first token is the 1-minute load: an unreadable one is no reading, never the 5-minute
+                // value moved up a slot.
+                let rest = value.trimmingCharacters(in: CharacterSet(charactersIn: "{} \t"))
+                guard let firstToken = rest.split(whereSeparator: \.isWhitespace).first,
+                      let first = Double(firstToken), first.isFinite, first >= 0 else { break }
+                t.load1 = first
+                recognised = true
             case "therm":
                 // `com.apple.system.thermalpressurelevel 0`; an error message from notifyutil is not a level.
                 if let level = ThermalLevel(notifyutilLine: value) {
@@ -412,12 +425,17 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
         "exit 0",
     ].joined(separator: "\n")
 
-    /// The exact ssh arguments: batch mode, a connect timeout, only already-trusted host keys, no forwarding, and
-    /// `--` before the host. The same hardening as `LogReader.sshArguments`, plus: known_hosts is never written
-    /// (`CheckHostIP=no`, `UpdateHostKeys=no`) and no command from ssh_config runs on a poll (`KnownHostsCommand`,
-    /// `ProxyCommand`, `LocalCommand`). Aliases, users and keys from ~/.ssh/config still apply.
+    /// The exact ssh arguments: no config file at all, batch mode, a connect timeout, only already-trusted host
+    /// keys, no forwarding, and `--` before the host. `-F /dev/null` comes first: neither `~/.ssh/config` nor the
+    /// system-wide ssh_config is read, so nothing in them (a `Match exec` hook above all, which ssh runs while it
+    /// parses the file, before any `-o` could stop it) can execute on a poll. The `-o` options stay as a second
+    /// layer: the same hardening as `LogReader.sshArguments`, plus known_hosts is never written (`CheckHostIP=no`,
+    /// `UpdateHostKeys=no`) and no command option runs (`KnownHostsCommand`, `ProxyCommand`, `LocalCommand`).
+    /// So aliases, users and keys named in ~/.ssh/config do not apply: the target is `user@host`, a hostname or an
+    /// address, and the key is a default identity file or one already in the ssh agent.
     static func sshArguments(host: String) -> [String] {
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ClearAllForwardings=yes",
+        ["-F", "/dev/null",
+         "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ClearAllForwardings=yes",
          "-o", "PermitLocalCommand=no", "-o", "LocalCommand=none", "-o", "ProxyCommand=none",
          "-o", "KnownHostsCommand=none", "-o", "CheckHostIP=no",
          "-o", "ForwardAgent=no", "-o", "ForwardX11=no",

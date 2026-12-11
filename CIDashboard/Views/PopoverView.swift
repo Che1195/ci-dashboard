@@ -202,8 +202,8 @@ struct FleetBanner: View {
 }
 
 /// One line per Mac: name, health, CPU, memory, die temperature, and any warning. Laid out to fit
-/// `width - 2 × padding` in every state (see `SnapshotTests.testHostStripsFitInEveryState`); the frame then pins the
-/// strip to exactly `width`, so strips always line up edge to edge.
+/// `width - 2 × padding` in every state (see `HostStripWidthTests.testHostStripsFitInEveryState`); the frame then
+/// pins the strip to exactly `width`, so strips always line up edge to edge.
 struct HostStrip: View {
     let status: HostStatus
     /// The strip's outer width; nil sizes to the content (measurement in tests).

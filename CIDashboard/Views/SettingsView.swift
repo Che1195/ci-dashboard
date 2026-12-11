@@ -249,7 +249,8 @@ private struct HostEditor: View {
 
     var body: some View {
         let problem = draft.saveProblem
-        let changed = draft != host
+        // The typed prefix text counts too, so an edit that is only a trailing comma can be saved or reverted.
+        let changed = HostConfig.isEdited(draft: draft, saved: host, prefixesText: prefixesText)
         Form {
             TextField("Name", text: $draft.name, prompt: Text("M5 Ultra"))
             TextField("Role", text: $draft.role, prompt: Text("Primary CI"))

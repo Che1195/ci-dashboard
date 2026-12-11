@@ -13,6 +13,10 @@ protocol CommandRunning: Sendable {
 
 /// Runs a command with no stdin and collects its output. Always returns within about `timeout + 3` seconds:
 /// SIGTERM at the deadline, SIGKILL 2 s later, and a hard stop that gives up on pipes a descendant keeps open.
+///
+/// Cancelling the Swift task that awaits `run` ends the child the same way, at once: SIGTERM, SIGKILL 2 s later if
+/// it is still running, and `run` throws `CancellationError` once the child is gone (within about 3 s). A task
+/// cancelled before the child starts launches nothing.
 struct ProcessRunner: CommandRunning {
     static let killGrace: TimeInterval = 2
     static let pipeGrace: TimeInterval = 1
@@ -44,57 +48,65 @@ struct ProcessRunner: CommandRunning {
     }
 
     func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) async throws -> CommandResult {
-        try await withCheckedThrowingContinuation { continuation in
-            let state = RunState(continuation)
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.environment = Self.environment(for: executable, inherited: ProcessInfo.processInfo.environment)
-            let out = Pipe(), err = Pipe()
-            process.standardOutput = out
-            process.standardError = err
-            process.standardInput = FileHandle.nullDevice
-            state.handles = [out.fileHandleForReading, err.fileHandleForReading]
+        let state = RunState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                // Cancelled before the child started: `begin` has thrown for us, and nothing is launched.
+                guard state.begin(continuation) else { return }
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+                process.environment = Self.environment(for: executable, inherited: ProcessInfo.processInfo.environment)
+                let out = Pipe(), err = Pipe()
+                process.standardOutput = out
+                process.standardError = err
+                process.standardInput = FileHandle.nullDevice
+                state.handles = [out.fileHandleForReading, err.fileHandleForReading]
 
-            out.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; state.streamEnded(stdout: true) }
-                else { state.append(data, stdout: true) }
-            }
-            err.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; state.streamEnded(stdout: false) }
-                else { state.append(data, stdout: false) }
-            }
-            // Strong captures below keep `state` alive until it resumes the continuation; it then drops its handles and
-            // buffers, so a late timer only holds an empty object.
-            process.terminationHandler = { p in
-                state.exited(p.terminationStatus)
-                // A descendant may keep a pipe open after the child exits; don't wait for it forever.
-                DispatchQueue.global().asyncAfter(deadline: .now() + Self.pipeGrace) { state.finish() }
-            }
+                out.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; state.streamEnded(stdout: true) }
+                    else { state.append(data, stdout: true) }
+                }
+                err.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; state.streamEnded(stdout: false) }
+                    else { state.append(data, stdout: false) }
+                }
+                // Strong captures below keep `state` alive until it resumes the continuation; it then drops its
+                // handles and buffers, so a late timer only holds an empty object.
+                process.terminationHandler = { p in
+                    state.exited(p.terminationStatus)
+                    // A descendant may keep a pipe open after the child exits; don't wait for it forever.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + Self.pipeGrace) { state.finish() }
+                }
 
-            do {
-                try process.run()
-            } catch {
-                state.fail(error)
-                return
-            }
-            let pid = process.processIdentifier
-            // Signals go to our child only until its termination handler has run (checked under the lock that
-            // handler takes). Foundation reaps the child just before calling the handler, so the window in which a
-            // signal could reach a recycled PID is microseconds, and PID reuse inside it is not realistic.
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                guard !state.isFinished else { return }
-                state.markTimedOut()
-                state.signalIfRunning(pid, SIGTERM)
-                DispatchQueue.global().asyncAfter(deadline: .now() + Self.killGrace) {
-                    state.signalIfRunning(pid, SIGKILL)
+                do {
+                    try process.run()
+                } catch {
+                    state.fail(error)
+                    return
+                }
+                let pid = process.processIdentifier
+                // From here a cancellation signals the child; one that arrived while it was starting does so now.
+                state.started(pid)
+                // Signals go to our child only until its termination handler has run (checked under the lock that
+                // handler takes). Foundation reaps the child just before calling the handler, so the window in which
+                // a signal could reach a recycled PID is microseconds, and PID reuse inside it is not realistic.
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    guard !state.isFinished else { return }
+                    state.markTimedOut()
+                    state.signalIfRunning(pid, SIGTERM)
+                    DispatchQueue.global().asyncAfter(deadline: .now() + Self.killGrace) {
+                        state.signalIfRunning(pid, SIGKILL)
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout + Self.killGrace + Self.pipeGrace) {
+                    state.finish()
                 }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout + Self.killGrace + Self.pipeGrace) {
-                state.finish()
-            }
+        } onCancel: {
+            state.cancel()
         }
     }
 }
@@ -107,9 +119,53 @@ private final class RunState: @unchecked Sendable {
     private var outDone = false, errDone = false
     private var status: Int32?
     private var timedOut = false
+    /// The awaiting task was cancelled: the child is ended and the run throws instead of returning a result.
+    private var cancelled = false
+    /// The child, once it has started.
+    private var pid: pid_t?
     var handles: [FileHandle] = []
 
-    init(_ continuation: CheckedContinuation<CommandResult, Error>) { self.continuation = continuation }
+    /// Takes the continuation to resume. False when the task was cancelled first: it has been resumed (throwing)
+    /// already, and the caller must not start the child.
+    func begin(_ continuation: CheckedContinuation<CommandResult, Error>) -> Bool {
+        let go: Bool = lock.withLock {
+            if cancelled { return false }
+            self.continuation = continuation
+            return true
+        }
+        if !go { continuation.resume(throwing: CancellationError()) }
+        return go
+    }
+
+    /// Records the running child. If the task was cancelled while the child was starting, ends it now.
+    func started(_ pid: pid_t) {
+        let endNow: Bool = lock.withLock {
+            self.pid = pid
+            return cancelled
+        }
+        if endNow { terminate(pid) }
+    }
+
+    /// The awaiting task was cancelled (called from the cancellation handler, on any thread, at most once).
+    func cancel() {
+        let running: pid_t? = lock.withLock {
+            cancelled = true
+            return pid
+        }
+        if let running { terminate(running) }
+    }
+
+    /// SIGTERM now, SIGKILL after `killGrace` if the child is still running, and a hard stop for pipes a descendant
+    /// keeps open. The continuation resumes on the usual path, once the child is really gone.
+    private func terminate(_ pid: pid_t) {
+        signalIfRunning(pid, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + ProcessRunner.killGrace) {
+            self.signalIfRunning(pid, SIGKILL)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + ProcessRunner.killGrace + ProcessRunner.pipeGrace) {
+            self.finish()
+        }
+    }
 
     var isFinished: Bool { lock.withLock { continuation == nil } }
 
@@ -149,18 +205,20 @@ private final class RunState: @unchecked Sendable {
         if complete { finish() }
     }
 
-    /// Resume with whatever has been collected. Safe to call any number of times.
+    /// Resume with whatever has been collected (a cancelled run throws instead). Safe to call any number of times.
     func finish() {
-        let (c, result): (CheckedContinuation<CommandResult, Error>?, CommandResult) = lock.withLock {
+        let (c, result): (CheckedContinuation<CommandResult, Error>?, Result<CommandResult, Error>) = lock.withLock {
             let c = continuation
             continuation = nil
+            if cancelled { return (c, .failure(CancellationError())) }
             // Output cut short (no exit, or a stream still open) is never reported as a clean result.
             let incomplete = status == nil || !outDone || !errDone || overflow
-            return (c, CommandResult(status: status ?? -1, stdout: out, stderr: err, timedOut: timedOut || incomplete))
+            return (c, .success(CommandResult(status: status ?? -1, stdout: out, stderr: err,
+                                              timedOut: timedOut || incomplete)))
         }
         guard let c else { return }
         releaseHandles()
-        c.resume(returning: result)
+        c.resume(with: result)
     }
 
     func fail(_ error: Error) {

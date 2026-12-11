@@ -20,7 +20,10 @@ final class DashboardStore {
                 pendingOpenings = []
                 saveAlerts()
             }
-            if settings.repos != oldValue.repos { forgetUnwatchedRepos() }
+            if settings.repos != oldValue.repos {
+                forgetUnwatchedRepos()
+                dropUnwatchedRecentRuns()
+            }
             if settings.refreshSeconds != oldValue.refreshSeconds || settings.hourlyDiscovery != oldValue.hourlyDiscovery {
                 startLoops()
             }
@@ -162,7 +165,9 @@ final class DashboardStore {
         let interval = max(10, settings.refreshSeconds)
         refreshLoop = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh(fromTimer: true)
+                // In a task of its own: cancelling this loop (a new interval) must not cancel a refresh under way,
+                // which would end its gh calls (see `ProcessRunner`) and show them as failures.
+                await Task { await self?.refresh(fromTimer: true) }.value
                 try? await Task.sleep(for: .seconds(interval))
             }
         }
@@ -171,7 +176,8 @@ final class DashboardStore {
         if settings.hourlyDiscovery {
             discoveryLoop = Task { [weak self] in
                 while !Task.isCancelled {
-                    await self?.discover()
+                    // In a task of its own, like the refresh above: restarting the loop never cuts a search short.
+                    await Task { await self?.discover() }.value
                     try? await Task.sleep(for: .seconds(3600))
                 }
             }
@@ -262,8 +268,16 @@ final class DashboardStore {
                            githubComplete: githubComplete)
     }
 
+    /// At the moment the watched repos change: stops showing runs of repos no longer watched, and an error that
+    /// may name one, without waiting for the replacement fetch (which a stalled refresh can hold back).
+    private func dropUnwatchedRecentRuns() {
+        let watched = Set(settings.repos.map { $0.lowercased() })
+        recentRuns.removeAll { !watched.contains($0.repo.lowercased()) }
+        recentRunsError = nil
+    }
+
     /// Starts fetching Recent runs unless a fetch for these settings is already under way. A fetch for older
-    /// settings is cancelled, and its result is never shown.
+    /// settings is cancelled, which also ends its gh calls (see `ProcessRunner`), and its result is never shown.
     private func startRecentRuns(_ repos: [String], client: GitHubClient?, generation: Int) {
         if recentRunsTask != nil, recentRunsGeneration == generation { return }
         recentRunsTask?.cancel()

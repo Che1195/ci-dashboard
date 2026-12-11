@@ -192,7 +192,8 @@ struct HostCard: View {
         VStack(alignment: .leading, spacing: 12) {
             header(t, level: level)
             if let error = status.error {
-                Label("\(status.config.name) \(error)", systemImage: "wifi.slash")
+                Label("\(status.config.name) \(error)",
+                      systemImage: status.config.isLocal ? "exclamationmark.triangle" : "wifi.slash")
                     .font(.caption).foregroundStyle(.orange)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -251,7 +252,7 @@ struct HostCard: View {
             Spacer(minLength: 6)
             VStack(alignment: .trailing, spacing: 4) {
                 ForEach(HostText.warnings(status), id: \.text) { w in
-                    Pill(text: w.text, color: w.color, systemImage: w.icon)
+                    Pill(text: w.text, color: w.color, systemImage: w.icon, spoken: w.spoken)
                 }
                 if let at = t?.at, status.error == nil {
                     Text(FleetRules.relative(at, now: now)).font(.caption2).foregroundStyle(.tertiary)
@@ -375,7 +376,7 @@ struct RecentRunsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "Recent runs", count: runs.count)
-                .help("The \(FleetRules.recentLimit) most recently started finished runs across the watched repos, newest first.")
+                .help("The \(FleetRules.recentLimit) most recently created finished runs across the watched repos, newest first.")
             VStack(spacing: 0) {
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)

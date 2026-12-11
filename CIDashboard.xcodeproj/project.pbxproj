@@ -27,6 +27,7 @@
 		E3CBDCC9504BC4F3FDBEE2FD /* Pass2FixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */; };
 		EAF8CCE2125D444D1B25F2CB /* Settings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9C4C6C9DACC6107FD4610CD /* Settings.swift */; };
 		F739E13CFBA7CFCB19434E30 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CE5F309F5F2E6E85F30230 /* Components.swift */; };
+		F98C6C2F9CAB7B298D70511D /* Pass3FixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 579BB0E7B2DFA659D07F1984 /* Pass3FixTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -49,6 +50,7 @@
 		34DE5EAD623E61DC856D385A /* Alerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Alerts.swift; sourceTree = "<group>"; };
 		47A0EDE621184C10E9EA291C /* StatusRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusRulesTests.swift; sourceTree = "<group>"; };
 		4CAABF692F75610D4444D70B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		579BB0E7B2DFA659D07F1984 /* Pass3FixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pass3FixTests.swift; sourceTree = "<group>"; };
 		635321D5BDA04CC3BA8DB25E /* CommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandRunner.swift; sourceTree = "<group>"; };
 		64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pass2FixTests.swift; sourceTree = "<group>"; };
 		6C58AB21A2C69BCDBB72B7CC /* PopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PopoverView.swift; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 			children = (
 				B106F98A3694AEC75EA5B7EE /* FleetTests.swift */,
 				64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */,
+				579BB0E7B2DFA659D07F1984 /* Pass3FixTests.swift */,
 				0D7867795565FE9D9C08DADE /* ReviewFixTests.swift */,
 				0F167BC707246D7278C016CA /* SnapshotTests.swift */,
 				47A0EDE621184C10E9EA291C /* StatusRulesTests.swift */,
@@ -231,6 +234,7 @@
 			files = (
 				625604B749637D7E295B1D64 /* FleetTests.swift in Sources */,
 				E3CBDCC9504BC4F3FDBEE2FD /* Pass2FixTests.swift in Sources */,
+				F98C6C2F9CAB7B298D70511D /* Pass3FixTests.swift in Sources */,
 				46736A026F1EBFD4F5A42AF5 /* ReviewFixTests.swift in Sources */,
 				4856A6E1003B9F62B1584E01 /* SnapshotTests.swift in Sources */,
 				AABB2428526E3983CBDCBEE8 /* StatusRulesTests.swift in Sources */,

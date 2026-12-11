@@ -26,8 +26,11 @@ Macs. Every GitHub call is `gh api <path>` (a GET); log reading is a local file 
 - **This Mac** (a Mac with an empty SSH target): natively, with no other program: Mach CPU and memory counters, the
   load average, `statfs` for the boot volume, `ProcessInfo` thermal state, and die temperatures from the IOHID sensors.
 - **Other Macs:** one fixed, read-only command per Mac over
-  `ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes …` (no password prompts, never trusts an
-  unknown host key, no forwarding). It runs `sysctl`, `vm_stat`, `df -k /`, `notifyutil` (thermal pressure) and, only
+  `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes …` (no password prompts, never
+  trusts an unknown host key, no forwarding). `-F /dev/null` means ssh reads no config file, so nothing in
+  `~/.ssh/config` (a `Match exec` hook, for example) ever executes on a poll. It also means aliases, users and keys
+  set there do not apply: enter each Mac's SSH target as `user@host`, or an IP address or hostname, directly, and
+  use a key that is a default identity file (such as `~/.ssh/id_ed25519`) or already in your ssh agent. It runs `sysctl`, `vm_stat`, `df -k /`, `notifyutil` (thermal pressure) and, only
   if Apple's developer tools are already installed, a short `python3 -I -B -S` snippet (isolated: no user site-packages, no `.pyc` files) that reads CPU ticks and die
   sensors.
   No sudo, nothing installed. A Mac without developer tools still reports everything but CPU % and die temperature.
@@ -59,8 +62,9 @@ Click the menu-bar dot, then the gear:
 - **Runner logs (optional):** per runner, a log file on this Mac or a host and path read with `ssh <host> tail`
   (non-interactive; set up key-based SSH first). Two patterns decide *holding*: the runner is holding when the latest
   line matching either pattern matches **Holding when**.
-- **Macs:** each Mac's name, role, SSH target (`user@host` or an address; leave empty for this Mac), runner name
-  prefixes (a runner belongs to the Mac with the longest matching prefix, ignoring case) and CI disk floor in GB.
+- **Macs:** each Mac's name, role, SSH target (`user@host`, or an IP address or hostname, entered directly:
+  `~/.ssh/config` aliases are not read; leave empty for this Mac), runner name prefixes (a runner belongs to the Mac
+  with the longest matching prefix, ignoring case) and CI disk floor in GB.
   Defaults: M5 Ultra (`10.10.10.2`, `studio-ultra-`, 150 GB), M5 Max (this Mac, `studio-max-`/`studio-`, 120 GB) and
   Mac Mini (`ches-mac-mini.local`, `mini-`, 30 GB). **Restore defaults** brings them back.
 - **General:** launch at login; notify when something goes red (on by default); refresh every 15, 30 (default) or
