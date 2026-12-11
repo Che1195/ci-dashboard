@@ -6,11 +6,15 @@ enum LogReader {
 
     static let localReadLimit: UInt64 = 1024 * 1024
 
-    /// The exact ssh arguments used. Tested: always `tail`, batch mode, a connect timeout, no forwarding or local
-    /// commands from the user's ssh config, and `--` so a path starting with `-` stays a file name.
+    /// The exact ssh arguments used. Tested: no config file at all (`-F /dev/null` stops `Match exec` and other
+    /// config hooks from running on a poll), always `tail`, batch mode, a connect timeout, no forwarding, no command
+    /// hooks, never writes `known_hosts`, and `--` so a host or path starting with `-` cannot be parsed as an option.
     static func sshArguments(host: String, path: String) -> [String] {
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ClearAllForwardings=yes",
-         "-o", "PermitLocalCommand=no", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        ["-F", "/dev/null",
+         "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ClearAllForwardings=yes",
+         "-o", "PermitLocalCommand=no", "-o", "LocalCommand=none", "-o", "ProxyCommand=none",
+         "-o", "KnownHostsCommand=none", "-o", "CheckHostIP=no",
+         "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
          "-o", "GSSAPIDelegateCredentials=no",
          // Never write known_hosts during a poll, and only talk to hosts already trusted.
          "-o", "UpdateHostKeys=no", "-o", "StrictHostKeyChecking=yes",

@@ -689,9 +689,20 @@ final class StatusRulesTests: XCTestCase {
 
     func testSSHNeverUpdatesKnownHosts() {
         let args = LogReader.sshArguments(host: "h", path: "/p")
-        for option in ["UpdateHostKeys=no", "StrictHostKeyChecking=yes", "ForkAfterAuthentication=no", "ControlMaster=no"] {
+        XCTAssertEqual(Array(args.prefix(2)), ["-F", "/dev/null"])
+        for option in [
+            "UpdateHostKeys=no", "StrictHostKeyChecking=yes", "CheckHostIP=no",
+            "KnownHostsCommand=none", "ProxyCommand=none", "LocalCommand=none",
+            "ForkAfterAuthentication=no", "ControlMaster=no"
+        ] {
             XCTAssertTrue(args.contains(option), option)
         }
+        guard let sep = args.firstIndex(of: "--") else {
+            return XCTFail("missing -- separator")
+        }
+        XCTAssertLessThan(0, sep)
+        XCTAssertLessThan(args.firstIndex(of: "CheckHostIP=no")!, sep)
+        XCTAssertLessThan(args.firstIndex(of: "KnownHostsCommand=none")!, sep)
     }
 
     /// Every command the client actually runs, through its real call sites, is `gh api <path>`.
