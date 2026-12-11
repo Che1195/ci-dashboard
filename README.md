@@ -59,8 +59,11 @@ to `/tmp/ci-dashboard-preview-*.png`; `TEST_RUNNER_LIVE_TELEMETRY=1` with
 Click the menu-bar dot, then the gear:
 - **Repos:** add `owner/repo`, or press **Find repos** to list repos you own that have self-hosted runners.
   *Check hourly* repeats the search. It only suggests; you add.
-- **Runner logs (optional):** per runner, a log file on this Mac or a host and path read with `ssh <host> tail`
-  (non-interactive; set up key-based SSH first). Two patterns decide *holding*: the runner is holding when the latest
+- **Runner logs (optional):** per runner, a log file on this Mac or a host and path read with
+  `ssh -F /dev/null <host> tail` (non-interactive, default port 22; `~/.ssh/config` aliases, users, ports,
+  `ProxyCommand`, and `IdentityFile` entries are not read — enter `user@host`, hostname or IP directly, with a default
+  identity key or ssh-agent key and an already-trusted host key such as `~/.ssh/known_hosts`). Two patterns decide
+  *holding*: the runner is holding when the latest
   line matching either pattern matches **Holding when**.
 - **Macs:** each Mac's name, role, SSH target (`user@host`, or an IP address or hostname, entered directly:
   `~/.ssh/config` aliases are not read; leave empty for this Mac), runner name prefixes (a runner belongs to the Mac
