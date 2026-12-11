@@ -7,6 +7,8 @@ struct PopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     static let width: CGFloat = 400
+    /// Every host strip is exactly this wide, whatever it shows: the popover's content width.
+    static let stripWidth: CGFloat = width - 24
     /// A concrete label colour, not the hierarchical `.primary`: inside glass that resolves through vibrancy and can
     /// wash out on a light background.
     static let footerInk = Color(nsColor: .labelColor)
@@ -32,7 +34,7 @@ struct PopoverView: View {
                     }
                     VStack(spacing: 2) {
                         ForEach(store.hostStatuses) { status in
-                            HostStrip(status: status)
+                            HostStrip(status: status, width: Self.stripWidth)
                         }
                     }
                     jobs(now: now, multiRepo: multiRepo)
@@ -199,17 +201,34 @@ struct FleetBanner: View {
     }
 }
 
-/// One line per Mac: name, health, CPU, memory, die temperature, and any warning.
+/// One line per Mac: name, health, CPU, memory, die temperature, and any warning. Laid out to fit
+/// `width - 2 × padding` in every state (see `SnapshotTests.testHostStripsFitInEveryState`); the frame then pins the
+/// strip to exactly `width`, so strips always line up edge to edge.
 struct HostStrip: View {
     let status: HostStatus
+    /// The strip's outer width; nil sizes to the content (measurement in tests).
+    var width: CGFloat?
+
+    static let padding: CGFloat = 8
 
     var body: some View {
+        content
+            .frame(width: width.map { $0 - 2 * Self.padding }, alignment: .leading)
+            .padding(.horizontal, Self.padding)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .help(status.error.map { "\(status.config.name) \($0)" } ?? HostText.role(status.config, status.telemetry))
+            .accessibilityElement(children: .combine)
+    }
+
+    /// The row itself, at its natural width.
+    var content: some View {
         let t = status.telemetry
-        HStack(spacing: 6) {
+        return HStack(spacing: 6) {
             HealthDot(level: FleetRules.level(status))
             Text(status.config.name).font(.callout.weight(.medium)).lineLimit(1)
                 .frame(width: 72, alignment: .leading)
-            let warnings = HostText.warnings(status)
+            let warnings = HostText.warnings(status, compact: true)
             if status.error == nil {
                 metric("cpu", HostText.cpu(t), label: "CPU", width: 46)
                 metric("memorychip", HostText.memoryUsed(t), label: "Memory used", width: 58)
@@ -220,15 +239,9 @@ struct HostStrip: View {
             }
             Spacer(minLength: 4)
             ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in
-                Pill(text: w.text, color: w.color, systemImage: w.icon)
+                Pill(text: w.text, color: w.color, systemImage: w.icon, spoken: w.spoken)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .help(status.error.map { "\(status.config.name) \($0)" } ?? HostText.role(status.config, t))
-        .accessibilityElement(children: .combine)
     }
 
     private func metric(_ icon: String, _ value: String, label: String, width: CGFloat) -> some View {

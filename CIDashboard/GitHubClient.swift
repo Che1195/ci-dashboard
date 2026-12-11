@@ -72,7 +72,8 @@ struct GitHubClient: Sendable {
         try await get("repos/\(repo)/actions/runs/\(runID)/jobs?filter=latest&per_page=\(Self.jobsPerPage)", as: APIJobList.self)
     }
 
-    /// The latest finished runs, for "Recent runs".
+    /// The `recentLimit` most recently created finished runs (GitHub orders this list by `created_at`, newest
+    /// first), for "Recent runs".
     func recentCompletedRuns(_ repo: String) async throws -> [APIRun] {
         try await get("repos/\(repo)/actions/runs?per_page=\(FleetRules.recentLimit)&status=completed", as: APIRunList.self,
                       timeout: Self.recentTimeout).workflow_runs

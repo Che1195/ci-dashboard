@@ -375,6 +375,7 @@ struct RecentRunsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "Recent runs", count: runs.count)
+                .help("The \(FleetRules.recentLimit) most recently started finished runs across the watched repos, newest first.")
             VStack(spacing: 0) {
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)

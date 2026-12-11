@@ -24,6 +24,7 @@
 		B850FC1FE15D04CA530DDE57 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6854D030C7B8FF68319F6CE /* Models.swift */; };
 		C8D5AB0FF2CB64ECFB209292 /* CIDashboardApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C462F0261641B3E937FBC7D /* CIDashboardApp.swift */; };
 		DCFDDC9D4B4064A836280D34 /* DashboardStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0344A1559CFC592C319F1EA7 /* DashboardStore.swift */; };
+		E3CBDCC9504BC4F3FDBEE2FD /* Pass2FixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */; };
 		EAF8CCE2125D444D1B25F2CB /* Settings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9C4C6C9DACC6107FD4610CD /* Settings.swift */; };
 		F739E13CFBA7CFCB19434E30 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CE5F309F5F2E6E85F30230 /* Components.swift */; };
 /* End PBXBuildFile section */
@@ -49,6 +50,7 @@
 		47A0EDE621184C10E9EA291C /* StatusRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusRulesTests.swift; sourceTree = "<group>"; };
 		4CAABF692F75610D4444D70B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		635321D5BDA04CC3BA8DB25E /* CommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandRunner.swift; sourceTree = "<group>"; };
+		64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pass2FixTests.swift; sourceTree = "<group>"; };
 		6C58AB21A2C69BCDBB72B7CC /* PopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PopoverView.swift; sourceTree = "<group>"; };
 		72651D99ECD84785F5CBF5D1 /* CIDashboardTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = CIDashboardTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		94D3C46A9A5BC3D1E9CF6038 /* FleetRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetRules.swift; sourceTree = "<group>"; };
@@ -117,6 +119,7 @@
 			isa = PBXGroup;
 			children = (
 				B106F98A3694AEC75EA5B7EE /* FleetTests.swift */,
+				64E5354A7E87F69B32791B9C /* Pass2FixTests.swift */,
 				0D7867795565FE9D9C08DADE /* ReviewFixTests.swift */,
 				0F167BC707246D7278C016CA /* SnapshotTests.swift */,
 				47A0EDE621184C10E9EA291C /* StatusRulesTests.swift */,
@@ -227,6 +230,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				625604B749637D7E295B1D64 /* FleetTests.swift in Sources */,
+				E3CBDCC9504BC4F3FDBEE2FD /* Pass2FixTests.swift in Sources */,
 				46736A026F1EBFD4F5A42AF5 /* ReviewFixTests.swift in Sources */,
 				4856A6E1003B9F62B1584E01 /* SnapshotTests.swift in Sources */,
 				AABB2428526E3983CBDCBEE8 /* StatusRulesTests.swift in Sources */,

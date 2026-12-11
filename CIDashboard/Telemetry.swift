@@ -228,7 +228,8 @@ enum TelemetryParser {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("Mach Virtual Memory Statistics"),
                let size = line.split(separator: " ").compactMap({ UInt64($0) }).first {
-                pageSize = size
+                // A page size of 0 would make every memory figure 0: keep the default instead.
+                if size > 0 { pageSize = size }
                 continue
             }
             if let colon = line.firstIndex(of: ":"), !line.contains("=") {
@@ -250,7 +251,7 @@ enum TelemetryParser {
             case "load":
                 // `{ 3.22 4.92 7.83 }`
                 let nums = value.split(whereSeparator: { $0 == " " || $0 == "{" || $0 == "}" }).compactMap { Double($0) }
-                if let first = nums.first, first >= 0 { t.load1 = first; recognised = true }
+                if let first = nums.first, first.isFinite, first >= 0 { t.load1 = first; recognised = true }
             case "therm":
                 // `com.apple.system.thermalpressurelevel 0`; an error message from notifyutil is not a level.
                 if let level = ThermalLevel(notifyutilLine: value) {
@@ -350,6 +351,8 @@ def ticks():
     if lc.host_statistics(H,3,b,C.byref(n)):return None
     return list(b)
 a=ticks();time.sleep(0.2);b=ticks()
+lc.mach_port_deallocate.argtypes=[C.c_uint,C.c_uint]
+lc.mach_port_deallocate(C.c_uint.in_dll(lc,"mach_task_self_").value,H)
 if a and b:
     d=[(y-x)&0xffffffff for x,y in zip(a,b)];t=sum(d)
     if t>0:print("cpu=%.1f"%(100.0*(t-d[2])/t))
@@ -367,8 +370,10 @@ def num(v):
     i=C.c_int(v);return own(cf.CFNumberCreate(None,9,C.byref(i)))
 ts=[]
 try:
-    k=(V*2)(s(b"PrimaryUsagePage"),s(b"PrimaryUsage"));v=(V*2)(num(0xff00),num(5))
-    m=own(cf.CFDictionaryCreate(None,k,v,2,C.addressof(V.in_dll(cf,"kCFTypeDictionaryKeyCallBacks")),C.addressof(V.in_dll(cf,"kCFTypeDictionaryValueCallBacks"))))
+    k0=s(b"PrimaryUsagePage");k1=s(b"PrimaryUsage");v0=num(0xff00);v1=num(5);m=None
+    if k0 and k1 and v0 and v1:
+        k=(V*2)(k0,k1);v=(V*2)(v0,v1)
+        m=own(cf.CFDictionaryCreate(None,k,v,2,C.addressof(V.in_dll(cf,"kCFTypeDictionaryKeyCallBacks")),C.addressof(V.in_dll(cf,"kCFTypeDictionaryValueCallBacks"))))
     cl=own(io.IOHIDEventSystemClientCreate(None))
     P=s(b"Product");ST=cf.CFStringGetTypeID();buf=C.create_string_buffer(256)
     if cl and m and P:
@@ -408,10 +413,14 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
     ].joined(separator: "\n")
 
     /// The exact ssh arguments: batch mode, a connect timeout, only already-trusted host keys, no forwarding, and
-    /// `--` before the host. The same hardening as `LogReader.sshArguments`.
+    /// `--` before the host. The same hardening as `LogReader.sshArguments`, plus: known_hosts is never written
+    /// (`CheckHostIP=no`, `UpdateHostKeys=no`) and no command from ssh_config runs on a poll (`KnownHostsCommand`,
+    /// `ProxyCommand`, `LocalCommand`). Aliases, users and keys from ~/.ssh/config still apply.
     static func sshArguments(host: String) -> [String] {
         ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ClearAllForwardings=yes",
-         "-o", "PermitLocalCommand=no", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+         "-o", "PermitLocalCommand=no", "-o", "LocalCommand=none", "-o", "ProxyCommand=none",
+         "-o", "KnownHostsCommand=none", "-o", "CheckHostIP=no",
+         "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
          "-o", "GSSAPIDelegateCredentials=no",
          "-o", "UpdateHostKeys=no", "-o", "StrictHostKeyChecking=yes",
          "-o", "ForkAfterAuthentication=no", "-o", "ControlMaster=no", "-o", "ControlPath=none",
@@ -420,14 +429,29 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
 
     /// Reads every host at once; each returns within `deadline`, so one slow Mac never holds up the others. A Mac
     /// whose last read is still running past its deadline is not read again until that read ends (see `inFlight`).
+    /// Hosts that name the same target (two entries for this Mac, or for one SSH target) share a single read per
+    /// pass, so they never collide with each other in `inFlight`.
     static func readAll(_ hosts: [HostConfig], runner: CommandRunning,
                         inFlight: InFlightSet = InFlightSet()) async -> [UUID: Result<HostTelemetry, TelemetryError>] {
-        await withTaskGroup(of: (UUID, Result<HostTelemetry, TelemetryError>).self) { group in
-            for host in hosts {
-                group.addTask { (host.id, await readWithDeadline(host, runner: runner, inFlight: inFlight)) }
+        var groups: [(target: HostConfig, ids: [UUID])] = []
+        var index: [String: Int] = [:]
+        for host in hosts {
+            let key = inFlightKey(host)
+            if let i = index[key] {
+                groups[i].ids.append(host.id)
+            } else {
+                index[key] = groups.count
+                groups.append((host, [host.id]))
+            }
+        }
+        return await withTaskGroup(of: ([UUID], Result<HostTelemetry, TelemetryError>).self) { group in
+            for (target, ids) in groups {
+                group.addTask { (ids, await readWithDeadline(target, runner: runner, inFlight: inFlight)) }
             }
             var out: [UUID: Result<HostTelemetry, TelemetryError>] = [:]
-            for await (id, result) in group { out[id] = result }
+            for await (ids, result) in group {
+                for id in ids { out[id] = result }
+            }
             return out
         }
     }
@@ -441,7 +465,10 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
                                  inFlight: InFlightSet = InFlightSet()) async -> Result<HostTelemetry, TelemetryError> {
         let key = inFlightKey(host)
         // A read abandoned at its deadline may still be running: never stack a second ssh on top of it.
-        guard inFlight.insert(key) else { return .failure(.unreachable("previous read still running")) }
+        guard inFlight.insert(key) else {
+            return .failure(host.isLocal ? .localUnavailable("previous read still running")
+                                         : .unreachable("previous read still running"))
+        }
         return await withCheckedContinuation { continuation in
             let once = OnceBox(continuation)
             Task.detached {
@@ -450,7 +477,7 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
                 once.resume(result)
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + deadline) {
-                once.resume(.failure(.unreachable("timed out")))
+                once.resume(.failure(host.isLocal ? .localUnavailable("timed out") : .unreachable("timed out")))
             }
         }
     }
@@ -495,13 +522,17 @@ extension TelemetryReader {
 }
 
 enum TelemetryError: Error, Equatable, Sendable {
+    /// An SSH target that couldn't be read.
     case unreachable(String)
+    /// This Mac's own read didn't finish (no SSH is involved).
+    case localUnavailable(String)
     case invalidHost
     case unreadable
 
     var message: String {
         switch self {
         case .unreachable(let why): "unreachable over SSH (\(why))"
+        case .localUnavailable(let why): "couldn't be read on this Mac (\(why))"
         case .invalidHost: "SSH target isn't valid"
         case .unreadable: "returned no readable telemetry"
         }

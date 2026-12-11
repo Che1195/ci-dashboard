@@ -94,7 +94,7 @@ final class ReviewFixTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "review-\(UUID().uuidString)"))
         let store = DashboardStore(commandRunner: RecordingRunner { _ in nil }, defaults: defaults)
         let ids = store.hostStatuses.map(\.id)
-        let before = store.settings.hosts
+        let before = store.hostRevisions
         store.applyTelemetry([ids[1]: .success(HostTelemetry(at: now, cpuPercent: 50))], at: now)
         XCTAssertEqual(store.histories[ids[1]]?.samples.count, 1)
 
@@ -104,12 +104,12 @@ final class ReviewFixTests: XCTestCase {
 
         // A reading taken from the old target, arriving after the change, is ignored.
         store.applyTelemetry([ids[1]: .success(HostTelemetry(at: now.addingTimeInterval(5), cpuPercent: 99))],
-                             at: now.addingTimeInterval(5), sampled: before)
+                             at: now.addingTimeInterval(5), revisions: before)
         XCTAssertNil(store.hostStatuses[1].telemetry)
         XCTAssertNil(store.histories[ids[1]])
         // One from the current target is kept.
         store.applyTelemetry([ids[1]: .success(HostTelemetry(at: now.addingTimeInterval(6), cpuPercent: 10))],
-                             at: now.addingTimeInterval(6), sampled: store.settings.hosts)
+                             at: now.addingTimeInterval(6), revisions: store.hostRevisions)
         XCTAssertEqual(store.hostStatuses[1].telemetry?.cpuPercent, 10)
     }
 

@@ -60,6 +60,14 @@ final class DashboardStore {
     /// The latest finished runs across the watched repos.
     private(set) var recentRuns: [CompletedRun] = []
     private(set) var recentRunsError: String?
+    /// The Recent runs fetch, owned apart from `refresh()`: a slow history read never holds up live status (or the
+    /// next refresh). At most one runs at a time; a settings change replaces it.
+    private var recentRunsTask: Task<Void, Never>?
+    /// The settings generation `recentRunsTask` was started for.
+    private var recentRunsGeneration: Int?
+    /// Per host, bumped whenever its SSH target changes or it is removed: a reading taken at an older revision is
+    /// someone else's, even when the target has since been changed back (A → B → A).
+    private(set) var hostRevisions: [UUID: Int] = [:]
 
     // Discovery
     private(set) var discovered: [String] = []
@@ -194,13 +202,13 @@ final class DashboardStore {
         let sources = settings.logSources
         let runner = commandRunner
 
+        // Recent runs fail on their own and in their own task: they never touch alerts or the status colour, and
+        // this refresh (and the next) never waits for them.
+        startRecentRuns(repos, client: ghClient, generation: generation)
         // A few repos at a time keeps the number of gh processes (and their pipes) bounded.
         async let snaps: [RepoSnapshot] = Self.snapshots(repos, client: ghClient)
         async let logs = LogReader.readAll(sources, runner: runner)
         async let rate = try? ghClient?.rateLimit()
-        // Recent runs fail on their own: they never touch alerts or the status colour, and live status is published
-        // without waiting for them (see the end of this function).
-        async let recent = Self.recentRuns(repos, client: ghClient)
         let (snapshots, logStatus, rateCore) = await (snaps, logs, rate)
         let now = Date()
         let settingsCurrent = generation == settingsGeneration
@@ -252,12 +260,29 @@ final class DashboardStore {
         lastRefresh = now
         await updateAlerts(found: AlertRules.alerts(dashboard, sources: settings.logSources, now: now),
                            githubComplete: githubComplete)
-        // History last: live runners, jobs and alerts are already on screen.
-        let recentResult = await recent
-        if generation == settingsGeneration {
-            recentRuns = recentResult.runs
-            recentRunsError = recentResult.error
+    }
+
+    /// Starts fetching Recent runs unless a fetch for these settings is already under way. A fetch for older
+    /// settings is cancelled, and its result is never shown.
+    private func startRecentRuns(_ repos: [String], client: GitHubClient?, generation: Int) {
+        if recentRunsTask != nil, recentRunsGeneration == generation { return }
+        recentRunsTask?.cancel()
+        recentRunsGeneration = generation
+        recentRunsTask = Task { [weak self] in
+            let result = await Self.recentRuns(repos, client: client)
+            guard let self, !Task.isCancelled else { return }
+            if generation == self.settingsGeneration {
+                self.recentRuns = result.runs
+                self.recentRunsError = result.error
+            }
+            self.recentRunsTask = nil
+            self.recentRunsGeneration = nil
         }
+    }
+
+    /// Waits for the Recent runs fetch under way, if any (tests).
+    func recentRunsSettled() async {
+        while let task = recentRunsTask { await task.value; if recentRunsTask == task { break } }
     }
 
     /// Each repo's snapshot, a few repos at a time (bounding gh processes and their pipes). Without gh, every repo
@@ -288,7 +313,8 @@ final class DashboardStore {
         let results = await withTaskGroup(of: (String, Result<[APIRun], Error>).self) { group in
             var iterator = repos.makeIterator()
             func addNext() -> Bool {
-                guard let repo = iterator.next() else { return false }
+                // A replaced fetch starts no more gh calls.
+                guard !Task.isCancelled, let repo = iterator.next() else { return false }
                 group.addTask {
                     do { return (repo, .success(try await client.recentCompletedRuns(repo))) } catch { return (repo, .failure(error)) }
                 }
@@ -321,17 +347,21 @@ final class DashboardStore {
     /// One status per configured host, keeping what is known about hosts that stay.
     private func syncHostStatuses() {
         let old = Dictionary(hostStatuses.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let kept = Set(settings.hosts.map(\.id))
+        // A removed host's readings in flight are dropped, even if a host with its id comes back (Restore defaults).
+        for id in old.keys where !kept.contains(id) { hostRevisions[id, default: 0] += 1 }
         hostStatuses = settings.hosts.map { config in
             var status = old[config.id] ?? HostStatus(config: config)
             // A changed SSH target makes old readings (and their history) someone else's.
             if status.config.host != config.host {
                 status = HostStatus(config: config)
                 histories[config.id] = nil
+                hostRevisions[config.id, default: 0] += 1
             }
             status.config = config
             return status
         }
-        histories = histories.filter { id, _ in settings.hosts.contains { $0.id == id } }
+        histories = histories.filter { id, _ in kept.contains(id) }
     }
 
     private func startTelemetryLoop() {
@@ -370,20 +400,21 @@ final class DashboardStore {
         repeat {
             refreshTelemetryAgain = false
             let hosts = settings.hosts
+            let revisions = hostRevisions
             let results = await TelemetryReader.readAll(hosts, runner: commandRunner, inFlight: telemetryInFlight)
-            applyTelemetry(results, at: Date(), sampled: hosts)
+            applyTelemetry(results, at: Date(), revisions: revisions)
         } while refreshTelemetryAgain
     }
 
-    /// Records one round of readings (also how tests and previews feed the store). `sampled` is the host list the
-    /// readings were taken from: a reading of a Mac whose SSH target has changed since is someone else's, so it is
-    /// dropped (and that Mac is read again).
+    /// Records one round of readings (also how tests and previews feed the store). `revisions` is `hostRevisions`
+    /// as it was when the readings were taken: a reading of a Mac whose target has changed since (even if changed
+    /// back) or that was removed meanwhile is someone else's, so it is dropped (and that Mac is read again).
     func applyTelemetry(_ results: [UUID: Result<HostTelemetry, TelemetryError>], at now: Date,
-                        sampled: [HostConfig]? = nil) {
-        let targets = sampled.map { Dictionary($0.map { ($0.id, $0.host) }, uniquingKeysWith: { a, _ in a }) }
+                        revisions: [UUID: Int]? = nil) {
         for i in hostStatuses.indices {
-            guard let result = results[hostStatuses[i].id] else { continue }
-            if let targets, targets[hostStatuses[i].id] != hostStatuses[i].config.host {
+            let id = hostStatuses[i].id
+            guard let result = results[id] else { continue }
+            if let revisions, revisions[id, default: 0] != hostRevisions[id, default: 0] {
                 refreshTelemetryAgain = true
                 continue
             }

@@ -274,7 +274,13 @@ private struct HostEditor: View {
                     prefixesText = HostConfig.prefixesText(host.runnerPrefixes)
                 }
                 .disabled(!changed)
-                Button("Save", action: save)
+                Button("Save") {
+                    // Show what is stored ("a, b" for "a, b,"), even when the saved host comes out equal to the
+                    // old one and so `onChange(of: host)` never fires.
+                    let stored = draft.cleaned().runnerPrefixes
+                    save()
+                    prefixesText = HostConfig.prefixesText(stored)
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!changed || problem != nil)
             }

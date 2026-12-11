@@ -111,6 +111,7 @@ final class SnapshotTests: XCTestCase {
                        agoMinutes: Double, seconds: Double, repo r: String = repo) -> CompletedRun {
             let finished = now.addingTimeInterval(-agoMinutes * 60)
             return CompletedRun(id: id, repo: r, workflow: wf, title: title, branch: branch, conclusion: conclusion,
+                                createdAt: finished.addingTimeInterval(-seconds - 5),
                                 startedAt: finished.addingTimeInterval(-seconds), finishedAt: finished,
                                 url: "https://github.com/\(r)/actions/runs/\(id)")
         }

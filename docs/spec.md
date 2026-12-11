@@ -83,19 +83,27 @@ Remembered runners show as *not registered* only when the runner list loaded in 
 only those whose log says holding, or shows fresh activity, show. Jobs are fetched six runs at a
 time. About 7 + N calls per repo per refresh; at 30 s with one busy repo, roughly 1,000 calls/hour of the 5,000-hour limit.
 Rate-limit remaining is shown in the footer.
-- `GET /repos/{r}/actions/runs?per_page=10&status=completed` (up to 10 repos) for **Recent runs**: the 10 newest
-  across repos, newest first. Informational only: a failed past run never changes the dot or alerts.
+- `GET /repos/{r}/actions/runs?per_page=10&status=completed` for every watched repo (a few at a time) for
+  **Recent runs**: the 10 most recently *created* finished runs across repos, newest first (GitHub's own `created_at`
+  order, so a long run that finished late can sit below a newer short one). Informational only: a failed past run
+  never changes the dot or alerts. Fetched on its own, outside the refresh: a slow history fetch never holds up the
+  live dashboard, and a settings change or a newer fetch cancels it, so an older answer is never shown.
 
 ## Fleet telemetry (v1.2)
 Settings hold `hosts` (name, role, SSH target, runner prefixes, CI disk floor GB); a settings.v1 without `hosts`
 decodes to the three defaults, and an empty list stays empty. A runner belongs to the Mac with the longest
 case-insensitive matching name prefix; unmatched runners show under *Other runners*.
 - This Mac (empty SSH target): native Mach/`statfs`/`ProcessInfo`/IOHID reads.
-- Other Macs: one fixed read-only command over `ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=yes`
-  with the same hardening as log reading; the target is validated first. Python (CPU %, die °C) runs only when
+- Other Macs: one fixed read-only command over `ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes`
+  with the same hardening as log reading, plus `UpdateHostKeys=no` and `CheckHostIP=no` (known_hosts is never
+  written) and `KnownHostsCommand=none`, `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no` (no
+  command from ssh_config runs on a poll); aliases, users and keys from `~/.ssh/config` still apply. The target is
+  validated first. Hosts sharing one SSH target (or two entries for this Mac) are read once per poll. Python (CPU %, die °C) runs only when
   `xcode-select -p` succeeds, so nothing ever prompts to install. Zero sudo.
-- All Macs concurrently, 7 s limit each, every 30 s (10 s while the window is open); 15 minutes of CPU and peak die
-  temperature kept for sparklines. A failed read keeps the last reading but marks the Mac unreachable.
+- All Macs concurrently (ssh limit `sshTimeout` = 4 s; each read answers within `deadline` = 9 s, else counts as
+  failed), every 30 s (10 s while the window is open); 15 minutes of CPU and peak die
+  temperature kept for sparklines. A failed read keeps the last reading but marks the Mac unreachable (this Mac: "couldn't be read"). A reading
+  for a Mac whose SSH target changed, or that was removed, during the read is dropped (per-Mac revision count).
 
 Host alerts join the overall status (never lowering it): **orange** for free disk under the floor
 (`M5 Max free disk 101 GB (under 120 GB CI floor)`), thermal *Serious* or a die ≥ 85 °C, or SSH unreachable;

@@ -402,10 +402,11 @@ final class FleetTests: XCTestCase {
 
     func testRecentRunsMergeAcrossReposAndCap() {
         func run(_ id: Int, _ minutes: Double) -> APIRun {
+            let created = now.addingTimeInterval(minutes * 60)
             var r = APIRun(id: id, name: "CI", display_title: "t", head_branch: "main", status: "completed",
-                           event: "push", created_at: now, run_started_at: now, html_url: nil)
+                           event: "push", created_at: created, run_started_at: created, html_url: nil)
             r.conclusion = "success"
-            r.updated_at = now.addingTimeInterval(minutes * 60)
+            r.updated_at = created.addingTimeInterval(60)
             return r
         }
         let a = (0..<8).map { run($0, Double($0)) }
@@ -414,13 +415,14 @@ final class FleetTests: XCTestCase {
         XCTAssertEqual(merged.count, 10)
         XCTAssertEqual(merged.first?.id, 107)
         XCTAssertEqual(merged.first?.repo, "o/b")
-        XCTAssertTrue(zip(merged, merged.dropFirst()).allSatisfy { $0.finishedAt >= $1.finishedAt })
+        XCTAssertTrue(zip(merged, merged.dropFirst()).allSatisfy { $0.createdAt >= $1.createdAt })
         // An in-progress run that slipped into the list is left out; a negative duration shows as unknown.
         var live = run(9, 1)
         live = APIRun(id: 9, name: nil, display_title: nil, head_branch: nil, status: "in_progress", event: nil,
                       created_at: now, run_started_at: now, html_url: nil)
         XCTAssertNil(FleetRules.completed(live, repo: "o/a"))
         var backwards = run(10, -5)
+        backwards.updated_at = now.addingTimeInterval(-10 * 60)   // before it started
         backwards.conclusion = "cancelled"
         XCTAssertNil(FleetRules.completed(backwards, repo: "o/a")?.duration)
     }
@@ -446,6 +448,7 @@ final class FleetTests: XCTestCase {
         SettingsStore.save(s, defaults)
         let store = await DashboardStore(commandRunner: runner, defaults: defaults)
         await store.refresh()
+        await store.recentRunsSettled()   // Recent runs load on their own, after the live refresh
         let recent = await store.recentRuns
         XCTAssertEqual(recent.map(\.id), [2, 1, 3])
         XCTAssertTrue(runner.calls.contains { $0.arguments == ["api", "repos/o/r/actions/runs?per_page=10&status=completed"] })

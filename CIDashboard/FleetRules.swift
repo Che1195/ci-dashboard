@@ -16,6 +16,8 @@ struct CompletedRun: Identifiable, Sendable, Equatable {
     let branch: String
     /// success | failure | cancelled | skipped | timed_out | action_required | neutral | stale | startup_failure
     let conclusion: String
+    /// When the run was created (queued): GitHub lists runs newest-created first, and so does Recent runs.
+    let createdAt: Date
     let startedAt: Date?
     let finishedAt: Date
     let url: String?
@@ -143,6 +145,7 @@ enum FleetRules {
             id: run.id, repo: repo, workflow: run.name ?? "Workflow",
             title: run.display_title ?? "", branch: run.head_branch ?? "",
             conclusion: run.conclusion ?? "unknown",
+            createdAt: run.created_at,
             // A duration needs a real start and a real end: `created_at` is when the run was queued, and a run with
             // no `updated_at` has no known end, so either missing shows "—" rather than an invented 0s.
             startedAt: run.updated_at == nil ? nil : run.run_started_at,
@@ -150,10 +153,13 @@ enum FleetRules {
             url: run.html_url)
     }
 
-    /// The newest finished runs across repos, newest first.
+    /// The `limit` most recently created finished runs across repos, newest-created first. Each repo's list is
+    /// GitHub's first page of completed runs, which GitHub orders by `created_at` (newest first), so merging those
+    /// pages by `created_at` gives the true newest `limit` across repos. It is not a finish-time order: a long run
+    /// created earlier sorts below a short one created later, even if it finished last.
     static func recent(_ byRepo: [(repo: String, runs: [APIRun])], limit: Int = recentLimit) -> [CompletedRun] {
         byRepo.flatMap { item in item.runs.compactMap { completed($0, repo: item.repo) } }
-            .sorted { $0.finishedAt != $1.finishedAt ? $0.finishedAt > $1.finishedAt : $0.id > $1.id }
+            .sorted { $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id > $1.id }
             .prefix(limit).map { $0 }
     }
 

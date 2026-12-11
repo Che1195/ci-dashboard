@@ -26,6 +26,8 @@ struct Pill: View {
     let text: String
     var color: Color = .secondary
     var systemImage: String?
+    /// What VoiceOver says, when the visible text is abbreviated.
+    var spoken: String?
 
     var body: some View {
         HStack(spacing: 3) {
@@ -39,6 +41,8 @@ struct Pill: View {
         .background(color.opacity(0.14), in: Capsule())
         .lineLimit(1)
         .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken ?? text)
     }
 }
 
@@ -333,15 +337,22 @@ enum HostText {
         return nil
     }
 
-    /// Short warnings for a host strip or card header, worst first.
-    static func warnings(_ status: HostStatus) -> [(text: String, color: Color, icon: String)] {
-        if status.error != nil { return [("Unreachable", .orange, "wifi.slash")] }
-        var out: [(String, Color, String)] = []
+    /// Short warnings for a host strip or card header, worst first. `compact` (the popover strip) drops "free"
+    /// from the disk pill; the drive icon and the spoken label still say what it is.
+    static func warnings(_ status: HostStatus, compact: Bool = false)
+        -> [(text: String, color: Color, icon: String, spoken: String)] {
+        if status.error != nil {
+            return status.config.isLocal
+                ? [("No reading", .orange, "exclamationmark.triangle", "No reading")]
+                : [("Unreachable", .orange, "wifi.slash", "Unreachable")]
+        }
+        var out: [(String, Color, String, String)] = []
         if let thermal = thermalWarning(status) {
-            out.append((thermal.text, thermal.color, "thermometer.high"))
+            out.append((thermal.text, thermal.color, "thermometer.high", "Hot: \(thermal.text)"))
         }
         if FleetRules.isLowDisk(status), let gb = status.telemetry?.diskFreeGB {
-            out.append(("\(Int(gb)) GB free", .orange, "internaldrive"))
+            let free = "\(Int(gb)) GB free"
+            out.append((compact ? "\(Int(gb)) GB" : free, .orange, "internaldrive", "Low disk: \(free)"))
         }
         return out
     }
