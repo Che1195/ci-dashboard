@@ -65,9 +65,9 @@ struct StateDot: View {
         case .busy: .blue
         case .idle: .green
         case .offline: .orange
-        case .disabled: Color(nsColor: .tertiaryLabelColor)
+        case .disabled: .secondary
         case .holding: .red
-        case .notRegistered: Color(nsColor: .tertiaryLabelColor)
+        case .notRegistered: .secondary
         }
     }
 
@@ -103,41 +103,69 @@ struct HealthDot: View {
     }
 }
 
-/// A 15-minute line with a soft fill. `range` fixes the scale (CPU is 0–100); otherwise it fits the data.
+/// A 15-minute line with a soft fill, on a true time axis: the right edge is now, the left edge 15 minutes ago, and a
+/// sample older than that drops off even if no newer one arrives. `range` fixes the scale (CPU is 0–100); otherwise
+/// it fits the data. VoiceOver reads a short summary instead of the drawing.
 struct Sparkline: View {
-    let values: [Double]
+    let points: [(at: Date, value: Double)]
+    let now: Date
+    var window: TimeInterval = MetricHistory.window
     var color: Color = .accentColor
     var range: ClosedRange<Double>?
+    /// What the values are, for VoiceOver: "CPU", "Die temperature".
+    var label = "Trend"
+    var unit = ""
+
+    /// Samples inside the window, oldest first.
+    static func visible(_ points: [(at: Date, value: Double)], now: Date, window: TimeInterval) -> [(at: Date, value: Double)] {
+        points.filter { now.timeIntervalSince($0.at) <= window && $0.at <= now }
+    }
+
+    /// "rising", "falling" or "steady" by more than 10 % of the range shown, from the first to the last sample.
+    static func summary(_ points: [(at: Date, value: Double)], label: String, unit: String) -> String {
+        guard let first = points.first?.value, let last = points.last?.value, points.count >= 2 else {
+            return "\(label): not enough readings yet"
+        }
+        let values = points.map(\.value)
+        let lo = values.min() ?? last, hi = values.max() ?? last
+        let delta = last - first
+        let threshold = max((hi - lo) * 0.1, 1)
+        let trend = delta > threshold ? "rising" : (delta < -threshold ? "falling" : "steady")
+        func f(_ v: Double) -> String { "\(Int(v.rounded()))\(unit)" }
+        return "\(label) over 15 minutes, \(trend): now \(f(last)), low \(f(lo)), high \(f(hi))"
+    }
 
     var body: some View {
+        let shown = Self.visible(points, now: now, window: window)
         Canvas { context, size in
-            guard values.count >= 2 else {
+            guard shown.count >= 2 else {
                 var base = Path()
                 base.move(to: CGPoint(x: 0, y: size.height - 0.5))
                 base.addLine(to: CGPoint(x: size.width, y: size.height - 0.5))
                 context.stroke(base, with: .color(.secondary.opacity(0.25)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
                 return
             }
+            let values = shown.map(\.value)
             let lo = range?.lowerBound ?? max(0, (values.min() ?? 0) - 3)
             let hi = range?.upperBound ?? ((values.max() ?? 1) + 3)
             let span = max(hi - lo, 0.001)
-            let step = size.width / CGFloat(values.count - 1)
-            let points = values.enumerated().map { i, v in
-                CGPoint(x: CGFloat(i) * step,
-                        y: size.height - CGFloat((min(max(v, lo), hi) - lo) / span) * (size.height - 2) - 1)
+            let points = shown.map { p in
+                CGPoint(x: size.width * CGFloat(1 - now.timeIntervalSince(p.at) / window),
+                        y: size.height - CGFloat((min(max(p.value, lo), hi) - lo) / span) * (size.height - 2) - 1)
             }
             var line = Path()
             line.addLines(points)
             var fill = line
-            fill.addLine(to: CGPoint(x: size.width, y: size.height))
-            fill.addLine(to: CGPoint(x: 0, y: size.height))
+            fill.addLine(to: CGPoint(x: points.last?.x ?? size.width, y: size.height))
+            fill.addLine(to: CGPoint(x: points.first?.x ?? 0, y: size.height))
             fill.closeSubpath()
             context.fill(fill, with: .linearGradient(
                 Gradient(colors: [color.opacity(0.28), color.opacity(0.02)]),
                 startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
             context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
         }
-        .accessibilityHidden(true)
+        .accessibilityElement()
+        .accessibilityLabel(Self.summary(shown, label: label, unit: unit))
     }
 }
 
@@ -183,13 +211,36 @@ struct CardBackground: ViewModifier {
 extension View {
     func card(tint: Color? = nil) -> some View { modifier(CardBackground(tint: tint)) }
 
-    /// Liquid Glass buttons on macOS 26 and later; borderless before.
+    /// Liquid Glass buttons on macOS 26 and later when built with Swift 6.2 (Xcode 26) or newer; a visible bordered
+    /// button otherwise, so the controls never fade into the background.
     @ViewBuilder func glassButton() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             buttonStyle(.glass)
         } else {
-            buttonStyle(.borderless)
+            buttonStyle(.bordered)
         }
+        #else
+        buttonStyle(.bordered)
+        #endif
+    }
+}
+
+/// Groups glass controls so they blend and morph together (macOS 26, Swift 6.2); a plain stack before.
+struct GlassGroup<Content: View>: View {
+    var spacing: CGFloat = 6
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) { HStack(spacing: spacing, content: content) }
+        } else {
+            HStack(spacing: spacing, content: content)
+        }
+        #else
+        HStack(spacing: spacing, content: content)
+        #endif
     }
 }
 
@@ -270,15 +321,27 @@ enum HostText {
         return parts.joined(separator: " · ")
     }
 
-    /// Short warnings for a host strip or card header.
+    /// The thermal warning, judged like `FleetRules.alerts`: the thermal state when it is Serious or worse, else a
+    /// hot die (85 °C orange, 95 °C red), the worse of the two winning. nil when fine or not current.
+    static func thermalWarning(_ status: HostStatus) -> (text: String, color: Color)? {
+        guard status.isCurrent, let t = status.telemetry else { return nil }
+        let peak = t.diePeakC
+        if t.thermal == .critical { return (ThermalLevel.critical.label, .red) }
+        if let peak, peak >= FleetRules.thermalAlarmC { return ("\(Int(peak.rounded())) °C", .red) }
+        if t.thermal == .serious { return (ThermalLevel.serious.label, .orange) }
+        if let peak, peak >= FleetRules.thermalWarnC { return ("\(Int(peak.rounded())) °C", .orange) }
+        return nil
+    }
+
+    /// Short warnings for a host strip or card header, worst first.
     static func warnings(_ status: HostStatus) -> [(text: String, color: Color, icon: String)] {
         if status.error != nil { return [("Unreachable", .orange, "wifi.slash")] }
         var out: [(String, Color, String)] = []
+        if let thermal = thermalWarning(status) {
+            out.append((thermal.text, thermal.color, "thermometer.high"))
+        }
         if FleetRules.isLowDisk(status), let gb = status.telemetry?.diskFreeGB {
             out.append(("\(Int(gb)) GB free", .orange, "internaldrive"))
-        }
-        if let thermal = status.telemetry?.thermal, thermal >= .serious {
-            out.append((thermal.label, thermal.color, "thermometer.high"))
         }
         return out
     }

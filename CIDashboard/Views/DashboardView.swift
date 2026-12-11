@@ -17,10 +17,7 @@ struct DashboardView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    Task {
-                        await store.refresh()
-                        await store.refreshTelemetry()
-                    }
+                    Task { await store.refreshAll() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .keyboardShortcut("r")
                 .help("Refresh now (⌘R)")
@@ -108,7 +105,9 @@ struct JobsSection: View {
                 }
                 ForEach(dashboard.running) { job in
                     JobRow(job: job, now: now, running: true, showRepo: showRepo)
-                    Divider().padding(.leading, 40)
+                    if job.id != dashboard.running.last?.id || !dashboard.queued.isEmpty {
+                        Divider().padding(.leading, 40)
+                    }
                 }
                 ForEach(dashboard.queued) { job in
                     JobRow(job: job, now: now, running: false, showRepo: showRepo)
@@ -201,7 +200,8 @@ struct HostCard: View {
             Grid(horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
                     MetricTile(title: "CPU", value: HostText.cpu(t), detail: HostText.load(t)) {
-                        Sparkline(values: history.samples.compactMap(\.cpu), color: .blue, range: 0...100)
+                        Sparkline(points: history.samples.compactMap { s in s.cpu.map { (s.at, $0) } }, now: now,
+                                  color: .blue, range: 0...100, label: "CPU", unit: "%")
                     }
                     MetricTile(title: "Memory", value: HostText.memoryUsed(t),
                                detail: t?.memFreePercent.map { "\($0)% free" }) {
@@ -211,18 +211,21 @@ struct HostCard: View {
                     }
                 }
                 GridRow {
+                    let floor = status.config.diskFloorGB
+                    let lowDisk = FleetRules.isLowDisk(status)
                     MetricTile(title: "Free SSD", value: t?.diskFreeBytes.map(FleetRules.bytes) ?? "—",
-                               detail: "floor \(status.config.diskFloorGB) GB",
-                               warning: FleetRules.isLowDisk(status)) {
+                               detail: floor > 0 ? "floor \(floor) GB" : nil,
+                               warning: lowDisk) {
                         if let free = t?.diskFreeBytes, let total = t?.diskTotalBytes, total > 0 {
                             CapacityBar(fraction: 1 - Double(free) / Double(total),
-                                        marker: 1 - Double(status.config.diskFloorGB) * 1e9 / Double(total),
-                                        color: FleetRules.isLowDisk(status) ? .orange : .teal)
+                                        marker: floor > 0 ? 1 - Double(floor) * 1e9 / Double(total) : nil,
+                                        color: lowDisk ? .orange : .teal)
                         }
                     }
                     MetricTile(title: "Thermal", value: t?.thermal?.label ?? "—", detail: HostText.temp(t),
-                               valueColor: t?.thermal.map { $0 >= .serious ? $0.color : .primary } ?? .primary) {
-                        Sparkline(values: history.samples.compactMap(\.temp), color: .orange)
+                               valueColor: HostText.thermalWarning(status)?.color ?? .primary) {
+                        Sparkline(points: history.samples.compactMap { s in s.temp.map { (s.at, $0) } }, now: now,
+                                  color: .orange, label: "Die temperature", unit: " °C")
                     }
                 }
             }

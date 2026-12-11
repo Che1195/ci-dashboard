@@ -182,6 +182,19 @@ enum OverallLevel: Int, Sendable, Comparable {
 struct OverallStatus: Sendable, Equatable {
     var level: OverallLevel
     var reasons: [String]
+    /// Each reason's own level, parallel to `reasons` when known (empty when not), so reasons can be shown worst
+    /// first.
+    var levels: [OverallLevel] = []
+
+    /// Adds a reason at its level, keeping the list worst first (stable within a level).
+    mutating func add(_ reason: String, _ reasonLevel: OverallLevel) {
+        var known = levels.count == reasons.count ? levels : Array(repeating: level, count: reasons.count)
+        level = max(level, reasonLevel)
+        let at = known.firstIndex { $0 < reasonLevel } ?? known.count
+        reasons.insert(reason, at: at)
+        known.insert(reasonLevel, at: at)
+        levels = known
+    }
 }
 
 struct Dashboard: Sendable, Equatable {

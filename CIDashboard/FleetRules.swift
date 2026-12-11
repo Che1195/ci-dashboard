@@ -117,19 +117,18 @@ enum FleetRules {
         return alerts(status).map(\.level).max() ?? .green
     }
 
+    /// Judged only from a current reading, like `alerts`: an unreachable Mac's old number isn't highlighted.
     static func isLowDisk(_ status: HostStatus) -> Bool {
-        guard let gb = status.telemetry?.diskFreeGB, status.config.diskFloorGB > 0 else { return false }
+        guard status.isCurrent, let gb = status.telemetry?.diskFreeGB, status.config.diskFloorGB > 0 else { return false }
         return gb < Double(status.config.diskFloorGB)
     }
 
-    /// Adds the hosts' problems to the GitHub status. Host problems never lower a level.
+    /// Adds the hosts' problems to the GitHub status, worst first (a red host problem shows above an orange GitHub
+    /// one). Host problems never lower a level.
     static func merge(_ status: OverallStatus, hosts: [HostStatus]) -> OverallStatus {
         var out = status
         for host in hosts {
-            for alert in alerts(host) {
-                out.level = max(out.level, alert.level)
-                out.reasons.append(alert.reason)
-            }
+            for alert in alerts(host) { out.add(alert.reason, alert.level) }
         }
         return out
     }
@@ -144,7 +143,9 @@ enum FleetRules {
             id: run.id, repo: repo, workflow: run.name ?? "Workflow",
             title: run.display_title ?? "", branch: run.head_branch ?? "",
             conclusion: run.conclusion ?? "unknown",
-            startedAt: run.run_started_at ?? run.created_at,
+            // A duration needs a real start and a real end: `created_at` is when the run was queued, and a run with
+            // no `updated_at` has no known end, so either missing shows "—" rather than an invented 0s.
+            startedAt: run.updated_at == nil ? nil : run.run_started_at,
             finishedAt: run.updated_at ?? run.run_started_at ?? run.created_at,
             url: run.html_url)
     }

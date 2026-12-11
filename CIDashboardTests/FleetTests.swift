@@ -83,7 +83,7 @@ final class FleetTests: XCTestCase {
         XCTAssertEqual(ThermalLevel(pressureLevel: 1), .fair)
         XCTAssertEqual(ThermalLevel(pressureLevel: 2), .serious)
         XCTAssertEqual(ThermalLevel(pressureLevel: 3), .critical)
-        XCTAssertEqual(ThermalLevel(pressureLevel: 4), .critical)
+        XCTAssertNil(ThermalLevel(pressureLevel: 4))
         XCTAssertNil(ThermalLevel(pressureLevel: -1))
         XCTAssertEqual(ThermalLevel(.serious), .serious)
         XCTAssertTrue(ThermalLevel.critical > .serious && ThermalLevel.fair > .nominal)
@@ -147,7 +147,7 @@ final class FleetTests: XCTestCase {
 
     func testTelemetrySSHIsHardenedAndFixed() {
         let args = TelemetryReader.sshArguments(host: "ches-mac-mini.local")
-        for option in ["BatchMode=yes", "ConnectTimeout=4", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes",
+        for option in ["BatchMode=yes", "ConnectTimeout=3", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes",
                        "PermitLocalCommand=no", "ForwardAgent=no", "ControlMaster=no"] {
             XCTAssertTrue(args.contains(option), option)
         }
@@ -396,7 +396,7 @@ final class FleetTests: XCTestCase {
         XCTAssertEqual(Format.duration(runs[1].duration ?? 0), "4m 05s")
         XCTAssertEqual(runs[1].title, "Fix login")
         XCTAssertEqual(runs[2].conclusion, "unknown")
-        XCTAssertEqual(runs[2].duration, 0)
+        XCTAssertNil(runs[2].duration)
         XCTAssertEqual(runs[2].branch, "")
     }
 

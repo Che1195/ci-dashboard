@@ -361,12 +361,8 @@ enum StatusRules {
     }
 
     static func overall(_ dash: Dashboard, now: Date) -> OverallStatus {
-        var level = OverallLevel.green
-        var reasons: [String] = []
-        func raise(_ l: OverallLevel, _ reason: String) {
-            level = max(level, l)
-            reasons.append(reason)
-        }
+        var status = OverallStatus(level: .green, reasons: [])
+        func raise(_ l: OverallLevel, _ reason: String) { status.add(reason, l) }
 
         for lane in dash.lanes {
             for r in lane.runners where r.state == .holding {
@@ -390,8 +386,8 @@ enum StatusRules {
         for error in dash.repoErrors { raise(.orange, error) }
         // Green means idle with nothing queued; any work in flight is at least blue.
         let busyRunner = dash.lanes.contains { $0.busyCount > 0 }
-        if level == .green && (!dash.running.isEmpty || !dash.queued.isEmpty || busyRunner) { level = .blue }
-        return OverallStatus(level: level, reasons: reasons)
+        if status.level == .green && (!dash.running.isEmpty || !dash.queued.isEmpty || busyRunner) { status.level = .blue }
+        return status
     }
 
     static func queueColorLevel(waited: TimeInterval) -> OverallLevel {

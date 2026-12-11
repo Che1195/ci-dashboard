@@ -39,8 +39,12 @@ struct GitHubClient: Sendable {
         return d
     }()
 
-    func get<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
-        let result = try await runner.run(ghPath, Self.arguments(for: path), timeout: 25)
+    static let timeout: TimeInterval = 25
+    /// History is extra: it gets less time, so a slow repo can't hold a refresh's end for long.
+    static let recentTimeout: TimeInterval = 15
+
+    func get<T: Decodable>(_ path: String, as type: T.Type, timeout: TimeInterval = timeout) async throws -> T {
+        let result = try await runner.run(ghPath, Self.arguments(for: path), timeout: timeout)
         if result.timedOut { throw GitHubError.timedOut(path) }
         guard result.status == 0 else {
             let message = String(decoding: result.stderr, as: UTF8.self)
@@ -70,8 +74,8 @@ struct GitHubClient: Sendable {
 
     /// The latest finished runs, for "Recent runs".
     func recentCompletedRuns(_ repo: String) async throws -> [APIRun] {
-        try await get("repos/\(repo)/actions/runs?per_page=\(FleetRules.recentLimit)&status=completed", as: APIRunList.self)
-            .workflow_runs
+        try await get("repos/\(repo)/actions/runs?per_page=\(FleetRules.recentLimit)&status=completed", as: APIRunList.self,
+                      timeout: Self.recentTimeout).workflow_runs
     }
 
     func rateLimit() async throws -> APIRateLimit.Core {

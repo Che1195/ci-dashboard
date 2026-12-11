@@ -13,6 +13,8 @@ struct SettingsView: View {
             GeneralSettings(store: store).tabItem { Label("General", systemImage: "gearshape") }
         }
         .frame(width: 600, height: 480)
+        // Opened from the menu-bar popover, an accessory app's window would otherwise stay behind the frontmost app.
+        .onAppear { NSApp.activate() }
     }
 }
 
@@ -144,11 +146,15 @@ private struct LogSettings: View {
                     store.settings.logSources.append(source)
                     selection = source.id
                 } label: { Image(systemName: "plus") }
+                .accessibilityLabel("Add runner log")
+                .help("Add runner log")
                 Button {
                     if let id = selection { drafts[id] = nil }
                     store.settings.logSources.removeAll { $0.id == selection }
                     selection = nil
                 } label: { Image(systemName: "minus") }
+                .accessibilityLabel("Remove selected runner log")
+                .help("Remove selected runner log")
                 .disabled(selection == nil)
             }
             .buttonStyle(.borderless)
@@ -209,11 +215,15 @@ private struct HostSettings: View {
                     store.settings.hosts.append(host)
                     selection = host.id
                 } label: { Image(systemName: "plus") }
+                .accessibilityLabel("Add Mac")
+                .help("Add Mac")
                 Button {
                     if let id = selection { drafts[id] = nil }
                     store.settings.hosts.removeAll { $0.id == selection }
                     selection = nil
                 } label: { Image(systemName: "minus") }
+                .accessibilityLabel("Remove selected Mac")
+                .help("Remove selected Mac")
                 .disabled(selection == nil)
                 Spacer()
                 Button("Restore defaults") {
@@ -233,6 +243,9 @@ private struct HostEditor: View {
     @Binding var draft: HostConfig
     let save: () -> Void
     let revert: () -> Void
+    /// What you typed, kept as typed: turning it into a list and back on every keystroke would eat a trailing
+    /// comma before the next prefix could be typed.
+    @State private var prefixesText = ""
 
     var body: some View {
         let problem = draft.saveProblem
@@ -242,8 +255,8 @@ private struct HostEditor: View {
             TextField("Role", text: $draft.role, prompt: Text("Primary CI"))
             TextField("SSH target", text: $draft.host, prompt: Text("empty = this Mac"))
             TextField("Runner prefixes", text: Binding(
-                get: { draft.runnerPrefixes.joined(separator: ", ") },
-                set: { draft.runnerPrefixes = $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }),
+                get: { prefixesText },
+                set: { prefixesText = $0; draft.runnerPrefixes = HostConfig.prefixes(from: $0) }),
                       prompt: Text("studio-ultra-, ultra-"))
             TextField("Disk floor (GB)", value: $draft.diskFloorGB, format: .number)
             Text("SSH uses your keys and known_hosts only (batch mode, strict host keys). Free space under the floor turns the dashboard orange. Changes apply when you click Save.")
@@ -256,13 +269,20 @@ private struct HostEditor: View {
                     Text("Not saved").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Revert", action: revert).disabled(!changed)
+                Button("Revert") {
+                    revert()
+                    prefixesText = HostConfig.prefixesText(host.runnerPrefixes)
+                }
+                .disabled(!changed)
                 Button("Save", action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!changed || problem != nil)
             }
         }
         .formStyle(.grouped)
+        .onAppear { prefixesText = HostConfig.prefixesText(draft.runnerPrefixes) }
+        // The saved host changed underneath (Save, or Restore defaults): show its prefixes.
+        .onChange(of: host) { prefixesText = HostConfig.prefixesText(draft.runnerPrefixes) }
     }
 }
 

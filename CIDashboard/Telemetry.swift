@@ -47,6 +47,15 @@ struct HostConfig: Codable, Hashable, Identifiable, Sendable {
     ]
 
     /// Trimmed, with empty prefixes dropped: what Save stores.
+    /// The prefixes typed into Settings: comma-separated, trimmed, blanks dropped. The text field keeps what was typed.
+    static func prefixes(from text: String) -> [String] {
+        text.split(separator: ",", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func prefixesText(_ prefixes: [String]) -> String { prefixes.joined(separator: ", ") }
+
     func cleaned() -> HostConfig {
         var c = self
         c.name = name.trimmingCharacters(in: .whitespaces)
@@ -87,15 +96,25 @@ enum ThermalLevel: String, Sendable, Equatable, Comparable {
         }
     }
 
-    /// `notifyutil -g com.apple.system.thermalpressurelevel`: 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping.
+    /// `notifyutil -g com.apple.system.thermalpressurelevel`: 0 nominal, 1 moderate, 2 heavy, 3 trapping. Anything
+    /// else is not a reading this app understands, so it is nil (never a made-up Critical).
     init?(pressureLevel: Int) {
         switch pressureLevel {
         case 0: self = .nominal
         case 1: self = .fair
         case 2: self = .serious
-        case 3...: self = .critical
+        case 3: self = .critical
         default: return nil
         }
+    }
+
+    static let pressureKey = "com.apple.system.thermalpressurelevel"
+
+    /// Exactly `com.apple.system.thermalpressurelevel N` with N in 0...3; nil for an error message or anything else.
+    init?(notifyutilLine line: String) {
+        let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard fields.count == 2, fields[0] == Self.pressureKey, let n = Int(fields[1]) else { return nil }
+        self.init(pressureLevel: n)
     }
 }
 
@@ -136,10 +155,20 @@ struct HostTelemetry: Sendable, Equatable {
 
     var diskFreeGB: Double? { diskFreeBytes.map { Double($0) / 1e9 } }
 
-    /// Activity Monitor's "Memory Used": app memory (anonymous minus purgeable) + wired + compressed.
+    /// Activity Monitor's "Memory Used": app memory (anonymous minus purgeable) + wired + compressed. nil when the
+    /// page counts are too large to add up (damaged output), instead of trapping.
     static func memoryUsed(anonymous: UInt64, purgeable: UInt64, wired: UInt64, compressor: UInt64, pageSize: UInt64)
-        -> UInt64 {
-        (anonymous.subtractingClamped(purgeable) + wired + compressor) * pageSize
+        -> UInt64? {
+        let (withWired, o1) = anonymous.subtractingClamped(purgeable).addingReportingOverflow(wired)
+        let (pages, o2) = withWired.addingReportingOverflow(compressor)
+        let (bytes, o3) = pages.multipliedReportingOverflow(by: pageSize)
+        return o1 || o2 || o3 ? nil : bytes
+    }
+
+    /// `df -k` kilobytes as bytes; nil when that would overflow.
+    static func kilobytes(_ kb: UInt64) -> UInt64? {
+        let (bytes, overflow) = kb.multipliedReportingOverflow(by: 1024)
+        return overflow ? nil : bytes
     }
 }
 
@@ -223,17 +252,19 @@ enum TelemetryParser {
                 let nums = value.split(whereSeparator: { $0 == " " || $0 == "{" || $0 == "}" }).compactMap { Double($0) }
                 if let first = nums.first, first >= 0 { t.load1 = first; recognised = true }
             case "therm":
-                // `com.apple.system.thermalpressurelevel 0`
-                if let n = value.split(separator: " ").last.flatMap({ Int($0) }), let level = ThermalLevel(pressureLevel: n) {
+                // `com.apple.system.thermalpressurelevel 0`; an error message from notifyutil is not a level.
+                if let level = ThermalLevel(notifyutilLine: value) {
                     t.thermal = level
                     recognised = true
                 }
             case "disk":
                 // A `df -k /` row: filesystem, 1K-blocks, used, available, …
                 let fields = value.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                if fields.count >= 4, let kb = UInt64(fields[3]) {
-                    t.diskFreeBytes = kb * 1024
-                    if let total = UInt64(fields[1]), total >= kb { t.diskTotalBytes = total * 1024 }
+                if fields.count >= 4, let kb = UInt64(fields[3]), let free = HostTelemetry.kilobytes(kb) {
+                    t.diskFreeBytes = free
+                    if let total = UInt64(fields[1]), total >= kb, let totalBytes = HostTelemetry.kilobytes(total) {
+                        t.diskTotalBytes = totalBytes
+                    }
                     recognised = true
                 }
             case "cpu":
@@ -252,9 +283,10 @@ enum TelemetryParser {
             }
         }
         if let anon = vm["Anonymous pages"], let wired = vm["Pages wired down"],
-           let compressor = vm["Pages occupied by compressor"] {
-            t.memUsedBytes = HostTelemetry.memoryUsed(anonymous: anon, purgeable: vm["Pages purgeable"] ?? 0,
-                                                      wired: wired, compressor: compressor, pageSize: pageSize)
+           let compressor = vm["Pages occupied by compressor"],
+           let used = HostTelemetry.memoryUsed(anonymous: anon, purgeable: vm["Pages purgeable"] ?? 0,
+                                               wired: wired, compressor: compressor, pageSize: pageSize) {
+            t.memUsedBytes = used
             recognised = true
         }
         return recognised ? t : nil
@@ -270,10 +302,15 @@ enum TelemetryParser {
         return (good.reduce(0, +) / Double(good.count), peak, good.count)
     }
 
-    /// CPU busy % between two `HOST_CPU_LOAD_INFO` tick samples (user, system, idle, nice).
+    /// CPU busy % between two `HOST_CPU_LOAD_INFO` tick samples (user, system, idle, nice). The kernel's counters
+    /// are 32-bit, so a later sample below an earlier one has wrapped: the difference is taken modulo 2^32.
     static func cpuPercent(_ a: [UInt64], _ b: [UInt64]) -> Double? {
         guard a.count == 4, b.count == 4 else { return nil }
-        let d = zip(a, b).map { $1 >= $0 ? $1 - $0 : 0 }
+        let d: [UInt64] = zip(a, b).map { x, y in
+            if y >= x { return y - x }
+            guard x <= UInt64(UInt32.max), y <= UInt64(UInt32.max) else { return 0 }
+            return UInt64(UInt32(truncatingIfNeeded: y) &- UInt32(truncatingIfNeeded: x))
+        }
         let total = d.reduce(0, +)
         guard total > 0 else { return nil }
         return 100 * Double(total - d[2]) / Double(total)
@@ -283,9 +320,13 @@ enum TelemetryParser {
 // MARK: - Reading (I/O)
 
 enum TelemetryReader {
-    static let sshTimeout: TimeInterval = 5
-    /// Every host read returns within this, whatever ssh does.
-    static let deadline: TimeInterval = 7
+    /// ssh's own limit. `ProcessRunner` stops it by `sshTimeout + 3` s at worst (2 s kill grace, 1 s pipe grace).
+    static let sshTimeout: TimeInterval = 4
+    /// Every host read returns within this, whatever ssh does: past the runner's worst case, so a slow but
+    /// finishing ssh reports its own error rather than a bare "timed out".
+    static let deadline: TimeInterval = 9
+    /// The longest ssh error text shown to people.
+    static let errorLimit = 160
 
     /// Letters, digits and `. _ - @ :` only, not starting with `-`: never an option, never shell syntax.
     static func isSafeHost(_ host: String) -> Bool {
@@ -302,38 +343,52 @@ L=C.CDLL
 cf=L("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 io=L("/System/Library/Frameworks/IOKit.framework/IOKit")
 lc=L("/usr/lib/libSystem.B.dylib")
+lc.mach_host_self.restype=C.c_uint
+H=lc.mach_host_self()
 def ticks():
     b=(C.c_uint*4)();n=C.c_uint(4)
-    if lc.host_statistics(lc.mach_host_self(),3,b,C.byref(n)):return None
+    if lc.host_statistics(H,3,b,C.byref(n)):return None
     return list(b)
 a=ticks();time.sleep(0.2);b=ticks()
 if a and b:
-    d=[y-x for x,y in zip(a,b)];t=sum(d)
+    d=[(y-x)&0xffffffff for x,y in zip(a,b)];t=sum(d)
     if t>0:print("cpu=%.1f"%(100.0*(t-d[2])/t))
 V=C.c_void_p
-for f,r,g in [("CFStringCreateWithCString",V,[V,C.c_char_p,C.c_uint]),("CFNumberCreate",V,[V,C.c_int,V]),("CFDictionaryCreate",V,[V,V,V,C.c_long,V,V]),("CFArrayGetCount",C.c_long,[V]),("CFArrayGetValueAtIndex",V,[V,C.c_long]),("CFStringGetCString",C.c_bool,[V,C.c_char_p,C.c_long,C.c_uint]),("CFRelease",None,[V])]:
+for f,r,g in [("CFStringCreateWithCString",V,[V,C.c_char_p,C.c_uint]),("CFNumberCreate",V,[V,C.c_int,V]),("CFDictionaryCreate",V,[V,V,V,C.c_long,V,V]),("CFArrayGetCount",C.c_long,[V]),("CFArrayGetValueAtIndex",V,[V,C.c_long]),("CFGetTypeID",C.c_ulong,[V]),("CFStringGetTypeID",C.c_ulong,[]),("CFStringGetCString",C.c_bool,[V,C.c_char_p,C.c_long,C.c_uint]),("CFRelease",None,[V])]:
     h=getattr(cf,f);h.restype=r;h.argtypes=g
-for f,r,g in [("IOHIDEventSystemClientCreate",V,[V]),("IOHIDEventSystemClientSetMatching",C.c_int,[V,V]),("IOHIDEventSystemClientCopyServices",V,[V]),("IOHIDServiceClientCopyProperty",V,[V,V]),("IOHIDServiceClientCopyEvent",V,[V,C.c_int64,C.c_int32,C.c_int64]),("IOHIDEventGetFloatValue",C.c_double,[V,C.c_int32])]:
+for f,r,g in [("IOHIDEventSystemClientCreate",V,[V]),("IOHIDEventSystemClientSetMatching",None,[V,V]),("IOHIDEventSystemClientCopyServices",V,[V]),("IOHIDServiceClientCopyProperty",V,[V,V]),("IOHIDServiceClientCopyEvent",V,[V,C.c_uint32,V,C.c_uint32]),("IOHIDEventGetFloatValue",C.c_double,[V,C.c_int32])]:
     h=getattr(io,f);h.restype=r;h.argtypes=g
-s=lambda x:cf.CFStringCreateWithCString(None,x,0x08000100)
+R=[]
+def own(x):
+    if x:R.append(x)
+    return x
+s=lambda x:own(cf.CFStringCreateWithCString(None,x,0x08000100))
 def num(v):
-    i=C.c_int(v);return cf.CFNumberCreate(None,9,C.byref(i))
-k=(V*2)(s(b"PrimaryUsagePage"),s(b"PrimaryUsage"));v=(V*2)(num(0xff00),num(5))
-d=cf.CFDictionaryCreate(None,k,v,2,C.addressof(V.in_dll(cf,"kCFTypeDictionaryKeyCallBacks")),C.addressof(V.in_dll(cf,"kCFTypeDictionaryValueCallBacks")))
-cl=io.IOHIDEventSystemClientCreate(None)
-io.IOHIDEventSystemClientSetMatching(cl,d)
-sv=io.IOHIDEventSystemClientCopyServices(cl)
-ts=[];P=s(b"Product");buf=C.create_string_buffer(256)
-if sv:
-    for i in range(cf.CFArrayGetCount(sv)):
-        x=cf.CFArrayGetValueAtIndex(sv,i);p=io.IOHIDServiceClientCopyProperty(x,P)
-        if not p:continue
-        ok=cf.CFStringGetCString(p,buf,256,0x08000100);cf.CFRelease(p)
-        if not ok or b"tdie" not in buf.value.lower():continue
-        e=io.IOHIDServiceClientCopyEvent(x,15,0,0)
-        if not e:continue
-        t=io.IOHIDEventGetFloatValue(e,15<<16);cf.CFRelease(e)
-        if 5<t<125:ts.append(t)
+    i=C.c_int(v);return own(cf.CFNumberCreate(None,9,C.byref(i)))
+ts=[]
+try:
+    k=(V*2)(s(b"PrimaryUsagePage"),s(b"PrimaryUsage"));v=(V*2)(num(0xff00),num(5))
+    m=own(cf.CFDictionaryCreate(None,k,v,2,C.addressof(V.in_dll(cf,"kCFTypeDictionaryKeyCallBacks")),C.addressof(V.in_dll(cf,"kCFTypeDictionaryValueCallBacks"))))
+    cl=own(io.IOHIDEventSystemClientCreate(None))
+    P=s(b"Product");ST=cf.CFStringGetTypeID();buf=C.create_string_buffer(256)
+    if cl and m and P:
+        io.IOHIDEventSystemClientSetMatching(cl,m)
+        sv=own(io.IOHIDEventSystemClientCopyServices(cl))
+        for i in range(cf.CFArrayGetCount(sv) if sv else 0):
+            x=cf.CFArrayGetValueAtIndex(sv,i)
+            if not x:continue
+            p=io.IOHIDServiceClientCopyProperty(x,P)
+            if not p:continue
+            try:ok=cf.CFGetTypeID(p)==ST and cf.CFStringGetCString(p,buf,256,0x08000100)
+            finally:cf.CFRelease(p)
+            if not ok or b"tdie" not in buf.value.lower():continue
+            e=io.IOHIDServiceClientCopyEvent(x,15,None,0)
+            if not e:continue
+            try:t=io.IOHIDEventGetFloatValue(e,15<<16)
+            finally:cf.CFRelease(e)
+            if 5<t<125:ts.append(t)
+finally:
+    for o in reversed(R):cf.CFRelease(o)
 if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
 """#
 
@@ -348,14 +403,14 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
         "echo therm=$(/usr/bin/notifyutil -g com.apple.system.thermalpressurelevel)",
         "echo disk=$(/bin/df -k / | /usr/bin/tail -n 1)",
         "/usr/bin/vm_stat",
-        "/usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/python3 -I -c '\(pythonProbe)'",
+        "/usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/python3 -I -B -S -c '\(pythonProbe)'",
         "exit 0",
     ].joined(separator: "\n")
 
     /// The exact ssh arguments: batch mode, a connect timeout, only already-trusted host keys, no forwarding, and
     /// `--` before the host. The same hardening as `LogReader.sshArguments`.
     static func sshArguments(host: String) -> [String] {
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ClearAllForwardings=yes",
+        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ClearAllForwardings=yes",
          "-o", "PermitLocalCommand=no", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
          "-o", "GSSAPIDelegateCredentials=no",
          "-o", "UpdateHostKeys=no", "-o", "StrictHostKeyChecking=yes",
@@ -363,11 +418,13 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
          "-T", "--", host, remoteScript]
     }
 
-    /// Reads every host at once; each returns within `deadline`, so one slow Mac never holds up the others.
-    static func readAll(_ hosts: [HostConfig], runner: CommandRunning) async -> [UUID: Result<HostTelemetry, TelemetryError>] {
+    /// Reads every host at once; each returns within `deadline`, so one slow Mac never holds up the others. A Mac
+    /// whose last read is still running past its deadline is not read again until that read ends (see `inFlight`).
+    static func readAll(_ hosts: [HostConfig], runner: CommandRunning,
+                        inFlight: InFlightSet = InFlightSet()) async -> [UUID: Result<HostTelemetry, TelemetryError>] {
         await withTaskGroup(of: (UUID, Result<HostTelemetry, TelemetryError>).self) { group in
             for host in hosts {
-                group.addTask { (host.id, await readWithDeadline(host, runner: runner)) }
+                group.addTask { (host.id, await readWithDeadline(host, runner: runner, inFlight: inFlight)) }
             }
             var out: [UUID: Result<HostTelemetry, TelemetryError>] = [:]
             for await (id, result) in group { out[id] = result }
@@ -375,11 +432,22 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
         }
     }
 
-    static func readWithDeadline(_ host: HostConfig, runner: CommandRunning) async -> Result<HostTelemetry, TelemetryError> {
-        await withCheckedContinuation { continuation in
+    /// The key a read is deduplicated on: the SSH target, or this Mac.
+    static func inFlightKey(_ host: HostConfig) -> String {
+        host.isLocal ? "local" : "ssh:" + host.host.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func readWithDeadline(_ host: HostConfig, runner: CommandRunning,
+                                 inFlight: InFlightSet = InFlightSet()) async -> Result<HostTelemetry, TelemetryError> {
+        let key = inFlightKey(host)
+        // A read abandoned at its deadline may still be running: never stack a second ssh on top of it.
+        guard inFlight.insert(key) else { return .failure(.unreachable("previous read still running")) }
+        return await withCheckedContinuation { continuation in
             let once = OnceBox(continuation)
             Task.detached {
-                once.resume(await read(host, runner: runner))
+                let result = await read(host, runner: runner)
+                inFlight.remove(key)
+                once.resume(result)
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + deadline) {
                 once.resume(.failure(.unreachable("timed out")))
@@ -388,7 +456,7 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
     }
 
     static func read(_ host: HostConfig, runner: CommandRunning) async -> Result<HostTelemetry, TelemetryError> {
-        if host.isLocal { return .success(await LocalTelemetry.read()) }
+        if host.isLocal { return .success(await LocalTelemetry.readOffPool()) }
         let target = host.host.trimmingCharacters(in: .whitespaces)
         guard isSafeHost(target) else { return .failure(.invalidHost) }
         let result: CommandResult
@@ -399,15 +467,30 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
         }
         if result.timedOut { return .failure(.unreachable("SSH timed out")) }
         // 255 is ssh's own failure (no route, refused, key not trusted); anything else ran the script.
-        if result.status == 255 {
-            let msg = String(decoding: result.stderr, as: UTF8.self)
-                .split(separator: "\n").last.map(String.init) ?? "ssh failed"
-            return .failure(.unreachable(msg))
-        }
+        if result.status == 255 { return .failure(.unreachable(sshError(result.stderr))) }
         guard let t = TelemetryParser.parseRemote(String(decoding: result.stdout, as: UTF8.self), at: Date()) else {
             return .failure(.unreadable)
         }
         return .success(t)
+    }
+}
+
+extension TelemetryReader {
+    /// ssh's last non-blank stderr line, made safe to show: control and format characters (terminal escapes,
+    /// bidi overrides) removed, whitespace collapsed and the length capped. "ssh failed" when nothing is left.
+    static func sshError(_ stderr: Data) -> String {
+        let text = String(decoding: stderr.suffix(8192), as: UTF8.self)
+        let last = text.split(whereSeparator: \.isNewline)
+            .last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? ""
+        let unsafe = CharacterSet.controlCharacters.union(.illegalCharacters)
+            .union(CharacterSet(charactersIn: "\u{200B}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}"))
+        var scalars = String.UnicodeScalarView()
+        for scalar in last.unicodeScalars {
+            scalars.append(unsafe.contains(scalar) ? " " : scalar)
+        }
+        let clean = String(scalars).split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        guard !clean.isEmpty else { return "ssh failed" }
+        return clean.count > errorLimit ? String(clean.prefix(errorLimit)) + "…" : clean
     }
 }
 
@@ -443,9 +526,27 @@ private final class OnceBox<T: Sendable>: @unchecked Sendable {
 // MARK: - This Mac (native, no subprocess)
 
 enum LocalTelemetry {
+    /// `read()` on a plain global queue: `statfs`, `host_statistics` and the IOKit walk block, and the cooperative
+    /// pool must not wait on them.
+    static func readOffPool() async -> HostTelemetry {
+        let first = await blocking { cpuTicks() }
+        try? await Task.sleep(for: .milliseconds(200))
+        return await blocking { sample(firstTicks: first) }
+    }
+
+    private static func blocking<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
+        }
+    }
+
     static func read() async -> HostTelemetry {
         let first = cpuTicks()
         try? await Task.sleep(for: .milliseconds(200))
+        return sample(firstTicks: first)
+    }
+
+    private static func sample(firstTicks first: [UInt64]?) -> HostTelemetry {
         let second = cpuTicks()
         var t = HostTelemetry(at: Date())
         let info = ProcessInfo.processInfo
@@ -459,8 +560,10 @@ enum LocalTelemetry {
         t.memFreePercent = sysctlInt("kern.memorystatus_level").flatMap { (0...100).contains($0) ? $0 : nil }
         var fs = statfs()
         if statfs("/", &fs) == 0 {
-            t.diskFreeBytes = UInt64(fs.f_bavail) * UInt64(fs.f_bsize)
-            t.diskTotalBytes = UInt64(fs.f_blocks) * UInt64(fs.f_bsize)
+            let free = UInt64(fs.f_bavail).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+            let total = UInt64(fs.f_blocks).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+            if !free.overflow { t.diskFreeBytes = free.partialValue }
+            if !total.overflow { t.diskTotalBytes = total.partialValue }
         }
         if let die = TelemetryParser.dieSummary(DieTemperature.read()) {
             t.dieAvgC = die.avg
@@ -470,12 +573,23 @@ enum LocalTelemetry {
         return t
     }
 
+    /// Calls `body` with a send right to the host port, released afterwards: every `mach_host_self()` call adds a
+    /// user reference, which leaks if never deallocated.
+    static func withHostPort<T>(_ body: (host_t) -> T?) -> T? {
+        let host = mach_host_self()
+        guard host != mach_port_t(MACH_PORT_NULL) else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        return body(host)
+    }
+
     static func cpuTicks() -> [UInt64]? {
         var load = host_cpu_load_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let kr = withUnsafeMutablePointer(to: &load) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+        let kr: kern_return_t? = withHostPort { host in
+            withUnsafeMutablePointer(to: &load) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+                }
             }
         }
         guard kr == KERN_SUCCESS else { return nil }
@@ -486,9 +600,11 @@ enum LocalTelemetry {
     static func memoryUsed() -> UInt64? {
         var vm = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
-        let kr = withUnsafeMutablePointer(to: &vm) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        let kr: kern_return_t? = withHostPort { host in
+            withUnsafeMutablePointer(to: &vm) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics64(host, HOST_VM_INFO64, $0, &count)
+                }
             }
         }
         guard kr == KERN_SUCCESS else { return nil }
@@ -510,13 +626,17 @@ enum LocalTelemetry {
 /// headers). Read-only, no privileges needed. Returns [] when any piece is missing.
 enum DieTemperature {
     private typealias ClientCreate = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
-    private typealias SetMatching = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Int32
+    private typealias SetMatching = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
     private typealias CopyServices = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
     private typealias CopyProperty = @convention(c) (UnsafeRawPointer, CFString) -> Unmanaged<CFTypeRef>?
-    private typealias CopyEvent = @convention(c) (UnsafeRawPointer, Int64, Int32, Int64) -> UnsafeMutableRawPointer?
+    /// `IOHIDServiceClientCopyEvent(service, IOHIDEventType type, IOHIDEventRef matching, IOOptionBits options)`.
+    private typealias CopyEvent = @convention(c) (UnsafeRawPointer, UInt32, UnsafeRawPointer?, UInt32)
+        -> UnsafeMutableRawPointer?
     private typealias GetFloat = @convention(c) (UnsafeMutableRawPointer, Int32) -> Double
 
-    static let temperatureEvent: Int64 = 15
+    static let temperatureEvent: UInt32 = 15
+    /// `IOHIDEventFieldBase(kIOHIDEventTypeTemperature)`: the event's level field.
+    static let temperatureField = Int32(bitPattern: temperatureEvent << 16)
 
     static func read() -> [Double] {
         guard let lib = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else { return [] }
@@ -533,18 +653,22 @@ enum DieTemperature {
               let client = create(kCFAllocatorDefault) else { return [] }
         defer { Unmanaged<AnyObject>.fromOpaque(client).release() }
         let matching = ["PrimaryUsagePage": 0xff00, "PrimaryUsage": 5] as CFDictionary
-        _ = setMatching(client, matching)
+        setMatching(client, matching)
         guard let services = copyServices(client)?.takeRetainedValue() else { return [] }
-        var out: [Double] = []
-        for i in 0..<CFArrayGetCount(services) {
-            guard let service = CFArrayGetValueAtIndex(services, i),
-                  let product = copyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
-                  product.lowercased().contains("tdie"),
-                  let event = copyEvent(service, temperatureEvent, 0, 0) else { continue }
-            let value = getFloat(event, Int32(temperatureEvent << 16))
-            Unmanaged<AnyObject>.fromOpaque(event).release()
-            if TelemetryParser.validDie(value) { out.append(value) }
+        // The service pointers below are borrowed from `services`: keep the array alive until the loop ends.
+        return withExtendedLifetime(services) {
+            var out: [Double] = []
+            for i in 0..<CFArrayGetCount(services) {
+                guard let service = CFArrayGetValueAtIndex(services, i),
+                      let property = copyProperty(service, "Product" as CFString)?.takeRetainedValue(),
+                      CFGetTypeID(property) == CFStringGetTypeID(),
+                      (property as! CFString as String).lowercased().contains("tdie"),
+                      let event = copyEvent(service, temperatureEvent, nil, 0) else { continue }
+                let value = getFloat(event, temperatureField)
+                Unmanaged<AnyObject>.fromOpaque(event).release()
+                if TelemetryParser.validDie(value) { out.append(value) }
+            }
+            return out
         }
-        return out
     }
 }

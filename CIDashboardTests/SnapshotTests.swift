@@ -37,6 +37,7 @@ final class SnapshotTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
         window.orderFrontRegardless()
+        window.makeKey()
         defer { window.orderOut(nil) }
         // Two passes: symbol images inside glass buttons arrive a frame late.
         for _ in 0..<2 {

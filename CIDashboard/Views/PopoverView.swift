@@ -7,6 +7,9 @@ struct PopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     static let width: CGFloat = 400
+    /// A concrete label colour, not the hierarchical `.primary`: inside glass that resolves through vibrancy and can
+    /// wash out on a light background.
+    static let footerInk = Color(nsColor: .labelColor)
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -78,28 +81,28 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            Button(action: showWindow) { Label("Open Window", systemImage: "macwindow") }
-                .keyboardShortcut("o")
-                .help("Open the dashboard window (⌘O)")
-            Button {
-                Task {
-                    await store.refresh()
-                    await store.refreshTelemetry()
+            GlassGroup {
+                Button(action: showWindow) { Label("Open Window", systemImage: "macwindow").foregroundStyle(Self.footerInk) }
+                    .keyboardShortcut("o")
+                    .help("Open the dashboard window (⌘O)")
+                Button {
+                    Task { await store.refreshAll() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise").foregroundStyle(Self.footerInk)
                 }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+                .keyboardShortcut("r")
+                .help("Refresh now (⌘R)")
+                SettingsLink { Label("Settings", systemImage: "gearshape").foregroundStyle(Self.footerInk) }
+                    .help("Settings (⌘,)")
             }
-            .keyboardShortcut("r")
-            .help("Refresh now (⌘R)")
-            SettingsLink { Label("Settings", systemImage: "gearshape") }
-                .help("Settings (⌘,)")
+            .labelStyle(.iconOnly)
+            .glassButton()
             Spacer()
             ReadOnlyBadge()
-            Button("Quit") { NSApp.terminate(nil) }
+            Button { NSApp.terminate(nil) } label: { Text("Quit").foregroundStyle(Color(nsColor: .secondaryLabelColor)) }
+                .buttonStyle(.plain)
                 .help("Quit CI Dashboard")
         }
-        .labelStyle(.iconOnly)
-        .glassButton()
         .controlSize(.regular)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -152,7 +155,7 @@ struct FleetBanner: View {
             if !overall.reasons.isEmpty {
                 let shown = compact ? Array(overall.reasons.prefix(4)) : overall.reasons
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(shown, id: \.self) { reason in
+                    ForEach(Array(shown.enumerated()), id: \.offset) { _, reason in
                         Label(reason, systemImage: icon)
                             .font(.callout)
                             .foregroundStyle(tone)
@@ -206,14 +209,18 @@ struct HostStrip: View {
             HealthDot(level: FleetRules.level(status))
             Text(status.config.name).font(.callout.weight(.medium)).lineLimit(1)
                 .frame(width: 72, alignment: .leading)
+            let warnings = HostText.warnings(status)
             if status.error == nil {
-                metric("cpu", HostText.cpu(t), width: 44)
-                metric("memorychip", HostText.memoryUsed(t), width: 58)
-                metric("thermometer.medium", HostText.tempShort(t), width: 52)
+                metric("cpu", HostText.cpu(t), label: "CPU", width: 46)
+                metric("memorychip", HostText.memoryUsed(t), label: "Memory used", width: 58)
+                // A thermal warning pill already says how hot it is; the plain reading would repeat it.
+                if HostText.thermalWarning(status) == nil {
+                    metric("thermometer.medium", HostText.tempShort(t), label: "Temperature", width: 62)
+                }
             }
             Spacer(minLength: 4)
-            ForEach(HostText.warnings(status), id: \.text) { w in
-                Pill(text: w.text, color: w.color, systemImage: w.icon).fixedSize()
+            ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in
+                Pill(text: w.text, color: w.color, systemImage: w.icon)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -224,12 +231,15 @@ struct HostStrip: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func metric(_ icon: String, _ value: String, width: CGFloat) -> some View {
+    private func metric(_ icon: String, _ value: String, label: String, width: CGFloat) -> some View {
         HStack(spacing: 3) {
             Image(systemName: icon).imageScale(.small).foregroundStyle(.tertiary)
             Text(value).font(.callout.monospacedDigit()).foregroundStyle(.primary)
+                .lineLimit(1).minimumScaleFactor(0.85)
         }
         .frame(width: width, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) \(value)")
     }
 }
 
@@ -254,7 +264,7 @@ struct CompactJobRow: View {
                     Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
-                Text(running ? Format.duration(waited) : Format.duration(waited))
+                Text(Format.duration(waited))
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(running ? Color.primary : JobText.queueColor(job, waited: waited))
             }

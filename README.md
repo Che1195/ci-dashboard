@@ -26,15 +26,17 @@ Macs. Every GitHub call is `gh api <path>` (a GET); log reading is a local file 
 - **This Mac** (a Mac with an empty SSH target): natively, with no other program: Mach CPU and memory counters, the
   load average, `statfs` for the boot volume, `ProcessInfo` thermal state, and die temperatures from the IOHID sensors.
 - **Other Macs:** one fixed, read-only command per Mac over
-  `ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=yes …` (no password prompts, never trusts an
+  `ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes …` (no password prompts, never trusts an
   unknown host key, no forwarding). It runs `sysctl`, `vm_stat`, `df -k /`, `notifyutil` (thermal pressure) and, only
-  if Apple's developer tools are already installed, a short `python3` snippet that reads CPU ticks and die sensors.
+  if Apple's developer tools are already installed, a short `python3 -I -B -S` snippet (isolated: no user site-packages, no `.pyc` files) that reads CPU ticks and die
+  sensors.
   No sudo, nothing installed. A Mac without developer tools still reports everything but CPU % and die temperature.
-- All Macs are read at once with a 7-second limit each, every 30 seconds (every 10 while the window is open). The SSH
+- All Macs are read at once with a 9-second limit each (ssh itself gets 4 s), every 30 seconds (every 10 while the window is open). The SSH
   target is checked before use (letters, digits, `.`, `_`, `-`, `@`, `:`; never starting with `-`).
 
 ## Requirements
-- macOS 15 or later, Xcode 16 or later, [xcodegen](https://github.com/yonaskolb/XcodeGen).
+- macOS 15 or later, Xcode 16 or later, [xcodegen](https://github.com/yonaskolb/XcodeGen). Built with Xcode 26
+  (Swift 6.2) and run on macOS 26, the popover's buttons use Liquid Glass; otherwise they fall back to bordered buttons.
 - The [GitHub CLI](https://cli.github.com), signed in (`gh auth status`) with access to the repos' Actions runners
   (repo admin). The app uses your `gh` login and stores no token.
 
