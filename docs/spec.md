@@ -83,6 +83,39 @@ Remembered runners show as *not registered* only when the runner list loaded in 
 only those whose log says holding, or shows fresh activity, show. Jobs are fetched six runs at a
 time. About 7 + N calls per repo per refresh; at 30 s with one busy repo, roughly 1,000 calls/hour of the 5,000-hour limit.
 Rate-limit remaining is shown in the footer.
+- `GET /repos/{r}/actions/runs?per_page=10&status=completed` for every watched repo (a few at a time) for
+  **Recent runs**: the 10 most recently *created* finished runs across repos, newest first (GitHub's own `created_at`
+  order, so a long run that finished late can sit below a newer short one). Informational only: a failed past run
+  never changes the dot or alerts. Fetched on its own, outside the refresh: a slow history fetch never holds up the
+  live dashboard, and a settings change or a newer fetch cancels it, so an older answer is never shown. Cancelling
+  it also ends its `gh` processes (SIGTERM, then SIGKILL after 2 s): cancelling the Swift task that awaits any
+  command the app runs ends that command. When the watched repos change, runs of repos no longer watched (and any
+  Recent runs error) leave the list at once, before the replacement fetch answers.
+
+## Fleet telemetry (v1.2)
+Settings hold `hosts` (name, role, SSH target, runner prefixes, CI disk floor GB); a settings.v1 without `hosts`
+decodes to the three defaults, and an empty list stays empty. A runner belongs to the Mac with the longest
+case-insensitive matching name prefix; unmatched runners show under *Other runners*.
+- This Mac (empty SSH target): native Mach/`statfs`/`ProcessInfo`/IOHID reads.
+- Other Macs: one fixed read-only command over
+  `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes`. `-F /dev/null` comes first,
+  so ssh reads no config file at all (neither `~/.ssh/config` nor the system-wide one) and nothing in one can
+  execute on a poll: a `Match exec` hook runs while ssh parses the file, which no `-o` option can stop. The same
+  hardening as log reading stays on top, plus `UpdateHostKeys=no` and `CheckHostIP=no` (known_hosts is never
+  written) and `KnownHostsCommand=none`, `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no`. So
+  aliases, users, ports and keys set in `~/.ssh/config` do not apply to telemetry: enter the target as `user@host`,
+  or an IP address or hostname, directly, with a key that is a default identity file (`~/.ssh/id_ed25519` and the
+  like) or already in the ssh agent, and the host key in `~/.ssh/known_hosts`. The target is
+  validated first. Hosts sharing one SSH target (or two entries for this Mac) are read once per poll. Python (CPU %, die °C) runs only when
+  `xcode-select -p` succeeds, so nothing ever prompts to install. Zero sudo.
+- All Macs concurrently (ssh limit `sshTimeout` = 4 s; each read answers within `deadline` = 9 s, else counts as
+  failed), every 30 s (10 s while the window is open); 15 minutes of CPU and peak die
+  temperature kept for sparklines. A failed read keeps the last reading but marks the Mac unreachable (this Mac: "couldn't be read"). A reading
+  for a Mac whose SSH target changed, or that was removed, during the read is dropped (per-Mac revision count).
+
+Host alerts join the overall status (never lowering it): **orange** for free disk under the floor
+(`M5 Max free disk 101 GB (under 120 GB CI floor)`), thermal *Serious* or a die ≥ 85 °C, or SSH unreachable;
+**red** for thermal *Critical* or a die ≥ 95 °C. They show in the dot, banner and popover, not as notifications.
 
 ## Notifications (v1.1)
 A runner holding, jobs no online runner can take (per label set), and a job queued over 10 min each notify once
@@ -172,3 +205,5 @@ These assume the setup the app is built for: your own Macs as runner hosts, and 
    queue and running jobs (cross-checked against `gh api` at the same moment).
 3. Screenshots of the popover/window and Settings saved with the PR.
 4. No hostnames, log paths, repo names or tokens in committed code (defaults are empty; settings live in UserDefaults).
+   One exception since v1.2: the default fleet in `HostConfig.defaults` names two SSH targets (`10.10.10.2` and
+   `ches-mac-mini.local`), which Settings → Macs can change or remove.

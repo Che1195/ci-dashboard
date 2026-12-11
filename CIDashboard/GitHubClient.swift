@@ -39,8 +39,12 @@ struct GitHubClient: Sendable {
         return d
     }()
 
-    func get<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
-        let result = try await runner.run(ghPath, Self.arguments(for: path), timeout: 25)
+    static let timeout: TimeInterval = 25
+    /// History is extra: it gets less time, so a slow repo can't hold a refresh's end for long.
+    static let recentTimeout: TimeInterval = 15
+
+    func get<T: Decodable>(_ path: String, as type: T.Type, timeout: TimeInterval = timeout) async throws -> T {
+        let result = try await runner.run(ghPath, Self.arguments(for: path), timeout: timeout)
         if result.timedOut { throw GitHubError.timedOut(path) }
         guard result.status == 0 else {
             let message = String(decoding: result.stderr, as: UTF8.self)
@@ -66,6 +70,13 @@ struct GitHubClient: Sendable {
     /// Only jobs that haven't finished matter here; `filter=latest` keeps re-run attempts out.
     func jobs(_ repo: String, runID: Int) async throws -> APIJobList {
         try await get("repos/\(repo)/actions/runs/\(runID)/jobs?filter=latest&per_page=\(Self.jobsPerPage)", as: APIJobList.self)
+    }
+
+    /// The `recentLimit` most recently created finished runs (GitHub orders this list by `created_at`, newest
+    /// first), for "Recent runs".
+    func recentCompletedRuns(_ repo: String) async throws -> [APIRun] {
+        try await get("repos/\(repo)/actions/runs?per_page=\(FleetRules.recentLimit)&status=completed", as: APIRunList.self,
+                      timeout: Self.recentTimeout).workflow_runs
     }
 
     func rateLimit() async throws -> APIRateLimit.Core {
