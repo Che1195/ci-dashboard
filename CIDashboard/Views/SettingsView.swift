@@ -307,7 +307,7 @@ private struct LogSourceEditor: View {
         Form {
             TextField("Runner name", text: $draft.runnerName, prompt: Text("exactly as GitHub shows it"))
             TextField("SSH host", text: $draft.host, prompt: Text("empty = this Mac, or user@host / hostname / IP"))
-            Text("SSH reads no ~/.ssh/config: enter user@host, a hostname, or an IP directly, using a default key or ssh-agent and an already-trusted host key in ~/.ssh/known_hosts.")
+            Text("SSH reads no ~/.ssh/config and connects on default port 22: enter user@host, a hostname, or an IP directly, using a default key or ssh-agent and an already-trusted host key (e.g. ~/.ssh/known_hosts).")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextField("Log path", text: $draft.path, prompt: Text("/path/to/runner.log"))

@@ -28,10 +28,12 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
     /// Why this source can't be saved as it stands, or nil.
     var saveProblem: String? {
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
-        if !trimmedHost.isEmpty, !TelemetryReader.isSafeHost(trimmedHost) {
-            return "SSH host has unsupported characters; use user@host, a hostname, or an IP."
+        if !trimmedHost.isEmpty {
+            if !TelemetryReader.isSafeHost(trimmedHost) {
+                return "SSH host may only use letters, digits and . _ - @ : (default port 22; no ssh:// URIs)."
+            }
+            if path.contains("\n") || path.contains("\r") { return "Remote log path cannot contain newlines." }
         }
-        if path.contains("\n") || path.contains("\r") { return "Log path cannot contain newlines." }
         if StatusRules.regex(holdPattern) == nil { return "“Holding when” needs a valid pattern." }
         // Without a clear pattern a hold could never end.
         if StatusRules.regex(clearPattern) == nil { return "“Cleared when” needs a valid pattern." }

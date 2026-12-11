@@ -687,34 +687,38 @@ final class StatusRulesTests: XCTestCase {
         XCTAssertFalse(try LogReader.localTailResult(path: url.path).complete)
     }
 
-    func testSSHNeverUpdatesKnownHostsOrReadsConfig() {
+    func testSSHNeverUpdatesKnownHostsOrReadsConfig() async {
         let args = LogReader.sshArguments(host: "h", path: "/p")
-        guard let sep = args.firstIndex(of: "--") else {
-            return XCTFail("missing -- separator")
-        }
-        let prefix = Array(args[..<sep])
-        XCTAssertEqual(Array(prefix.prefix(2)), ["-F", "/dev/null"])
-        XCTAssertEqual(prefix.filter { $0 == "-F" }.count, 1)
-        let optionPairs = stride(from: 2, to: prefix.count - 1, by: 2).compactMap { i -> String? in
-            prefix[i] == "-o" ? prefix[i + 1] : nil
-        }
-        for option in [
-            "BatchMode=yes", "ConnectTimeout=4", "ClearAllForwardings=yes",
-            "PermitLocalCommand=no", "LocalCommand=none", "ProxyCommand=none",
-            "KnownHostsCommand=none", "CheckHostIP=no",
-            "ForwardAgent=no", "ForwardX11=no", "GSSAPIDelegateCredentials=no",
-            "UpdateHostKeys=no", "StrictHostKeyChecking=yes",
-            "ForkAfterAuthentication=no", "ControlMaster=no", "ControlPath=none"
-        ] {
-            XCTAssertTrue(optionPairs.contains(option), "missing -o \(option) before --")
-        }
-        XCTAssertEqual(prefix.last, "-T")
-        XCTAssertEqual(sep, args.count - 3)
+        let expectedPrefix = [
+            "-F", "/dev/null",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ClearAllForwardings=yes",
+            "-o", "PermitLocalCommand=no", "-o", "LocalCommand=none", "-o", "ProxyCommand=none",
+            "-o", "KnownHostsCommand=none", "-o", "CheckHostIP=no",
+            "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+            "-o", "GSSAPIDelegateCredentials=no",
+            "-o", "UpdateHostKeys=no", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ForkAfterAuthentication=no", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-T", "--"
+        ]
+        XCTAssertEqual(Array(args.dropLast(2)), expectedPrefix)
 
         var bad = LogSource(); bad.host = "bad\thost"
         XCTAssertNotNil(bad.saveProblem)
+        var uri = LogSource(); uri.host = "ssh://che@10.10.10.2:2222"
+        XCTAssertNotNil(uri.saveProblem)
+        var localNewline = LogSource(); localNewline.host = ""; localNewline.path = "/tmp/a\nb.log"
+        XCTAssertNil(localNewline.saveProblem)
         var ok = LogSource(); ok.host = "che@10.10.10.2"
         XCTAssertNil(ok.saveProblem)
+
+        let recorder = RecordingRunner { _ in "" }
+        var badRuntime = LogSource(); badRuntime.host = "-oProxyCommand=id"; badRuntime.path = "/tmp/a.log"
+        do {
+            _ = try await LogReader.tail(badRuntime, runner: recorder)
+            XCTFail("expected invalid host error")
+        } catch {
+            XCTAssertTrue(recorder.calls.isEmpty)
+        }
     }
 
     /// Every command the client actually runs, through its real call sites, is `gh api <path>`.

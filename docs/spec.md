@@ -39,10 +39,10 @@ local file or runs `ssh <host> tail -n <N> <path>`. A unit test checks that ever
   their own timestamps, which serve as its age). One source per runner name: the first wins. SSH uses `-F /dev/null`
   with forwarding, `LocalCommand`, `ProxyCommand`, `KnownHostsCommand`, `UpdateHostKeys`, and `CheckHostIP` off, and
   runs `tail -n 201 -- '<path>'`. Because `~/.ssh/config` and `/etc/ssh/ssh_config` are not read (`Match exec` hooks
-  never execute), aliases, `User`, `Port`, `ProxyCommand`, and `IdentityFile` entries do not apply: enter `user@host`,
-  a hostname, or an IP directly, using a default identity file or ssh-agent key and an already-trusted host key in
-  `~/.ssh/known_hosts`. Local paths must be regular files and are opened without blocking. Log reads that fail show
-  "log unreadable" and never change other status.
+  never execute), aliases, `User`, `Port`, `ProxyCommand`, and `IdentityFile` entries do not apply (and `ssh://` URIs
+  are rejected): enter `user@host`, a hostname, or an IP directly (default port 22), using a default identity file or
+  ssh-agent key and an already-trusted host key (e.g. `~/.ssh/known_hosts`). Local paths must be regular files and are
+  opened without blocking. Log reads that fail show "log unreadable" and never change other status.
 - **Ephemeral runners** (they vanish from the API between jobs): runners seen in the last 24 h but missing now show as
   *not registered*, greyed, with "last seen", instead of disappearing, unless their own log shows fresh activity
   (see *Log activity* below), which keeps them Busy or Idle while they register again.
