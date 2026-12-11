@@ -83,6 +83,23 @@ Remembered runners show as *not registered* only when the runner list loaded in 
 only those whose log says holding, or shows fresh activity, show. Jobs are fetched six runs at a
 time. About 7 + N calls per repo per refresh; at 30 s with one busy repo, roughly 1,000 calls/hour of the 5,000-hour limit.
 Rate-limit remaining is shown in the footer.
+- `GET /repos/{r}/actions/runs?per_page=10&status=completed` (up to 10 repos) for **Recent runs**: the 10 newest
+  across repos, newest first. Informational only: a failed past run never changes the dot or alerts.
+
+## Fleet telemetry (v1.2)
+Settings hold `hosts` (name, role, SSH target, runner prefixes, CI disk floor GB); a settings.v1 without `hosts`
+decodes to the three defaults, and an empty list stays empty. A runner belongs to the Mac with the longest
+case-insensitive matching name prefix; unmatched runners show under *Other runners*.
+- This Mac (empty SSH target): native Mach/`statfs`/`ProcessInfo`/IOHID reads.
+- Other Macs: one fixed read-only command over `ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=yes`
+  with the same hardening as log reading; the target is validated first. Python (CPU %, die °C) runs only when
+  `xcode-select -p` succeeds, so nothing ever prompts to install. Zero sudo.
+- All Macs concurrently, 7 s limit each, every 30 s (10 s while the window is open); 15 minutes of CPU and peak die
+  temperature kept for sparklines. A failed read keeps the last reading but marks the Mac unreachable.
+
+Host alerts join the overall status (never lowering it): **orange** for free disk under the floor
+(`M5 Max free disk 101 GB (under 120 GB CI floor)`), thermal *Serious* or a die ≥ 85 °C, or SSH unreachable;
+**red** for thermal *Critical* or a die ≥ 95 °C. They show in the dot, banner and popover, not as notifications.
 
 ## Notifications (v1.1)
 A runner holding, jobs no online runner can take (per label set), and a job queued over 10 min each notify once

@@ -68,6 +68,12 @@ struct GitHubClient: Sendable {
         try await get("repos/\(repo)/actions/runs/\(runID)/jobs?filter=latest&per_page=\(Self.jobsPerPage)", as: APIJobList.self)
     }
 
+    /// The latest finished runs, for "Recent runs".
+    func recentCompletedRuns(_ repo: String) async throws -> [APIRun] {
+        try await get("repos/\(repo)/actions/runs?per_page=\(FleetRules.recentLimit)&status=completed", as: APIRunList.self)
+            .workflow_runs
+    }
+
     func rateLimit() async throws -> APIRateLimit.Core {
         try await get("rate_limit", as: APIRateLimit.self).resources.core
     }

@@ -7,22 +7,28 @@ struct CIDashboardApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            DashboardView(store: store, inWindow: false)
-                .frame(width: 460, height: 600)
+            PopoverView(store: store)
         } label: {
             MenuBarLabel(store: store)
         }
         .menuBarExtraStyle(.window)
 
         Window("CI Dashboard", id: "dashboard") {
-            DashboardView(store: store, inWindow: true)
-                .frame(minWidth: 520, minHeight: 480)
+            DashboardView(store: store)
+                .frame(minWidth: 560, minHeight: 480)
                 // A Dock icon while the window is open, so Cmd-Tab reaches it; menu-bar only otherwise.
-                .onAppear { NSApp.setActivationPolicy(.regular) }
-                .onDisappear { NSApp.setActivationPolicy(.accessory) }
+                // While it's open, Mac health is read every 10 s for the sparklines.
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    store.windowVisible = true
+                }
+                .onDisappear {
+                    NSApp.setActivationPolicy(.accessory)
+                    store.windowVisible = false
+                }
                 .task { await Snapshotter.runIfRequested(store: store) }
         }
-        .defaultSize(width: 640, height: 780)
+        .defaultSize(width: 1080, height: 860)
 
         Settings {
             SettingsView(store: store)
@@ -41,8 +47,10 @@ struct MenuBarLabel: View {
         // Before the first refresh the dot is grey, unless there is already something to say (a hold saved by the
         // last run): that shows at once.
         let loading = store.lastRefresh == nil && level == .green
-        Image(nsImage: StatusIcon.image(level, refreshing: loading))
-            .accessibilityLabel("CI status: \(loading ? "loading" : StatusIcon.word(level))")
+        let running = store.dashboard.running.count
+        Image(nsImage: StatusIcon.image(level, refreshing: loading, running: running))
+            .accessibilityLabel("CI status: \(loading ? "loading" : StatusIcon.word(level))"
+                                + (running > 0 ? ", \(running) running" : ""))
             .task {
                 // `--open-window` opens the dashboard window at launch (handy for screenshots and for a
                 // login item that should show the window).
@@ -73,10 +81,24 @@ enum StatusIcon {
         }
     }
 
-    /// A small gauge glyph: a ring, filled with the status colour. Not a template image, so the colour shows.
-    static func image(_ level: OverallLevel, refreshing: Bool) -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { rect in
+    /// The count beside the dot: nothing when idle, capped so the menu-bar item stays narrow.
+    static func badge(_ running: Int) -> String? {
+        running <= 0 ? nil : (running > 99 ? "99+" : "\(running)")
+    }
+
+    /// A small gauge glyph: a ring, filled with the status colour, and the number of running jobs beside it.
+    /// Not a template image, so the colour shows.
+    static func image(_ level: OverallLevel, refreshing: Bool, running: Int = 0) -> NSImage {
+        let text = badge(running).map {
+            NSAttributedString(string: $0, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ])
+        }
+        let textWidth = text.map { ceil($0.size().width) + 3 } ?? 0
+        let size = NSSize(width: 18 + textWidth, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let rect = NSRect(x: 0, y: 0, width: 18, height: 18)
             let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 2.5, dy: 2.5))
             ring.lineWidth = 1.5
             NSColor.labelColor.withAlphaComponent(0.85).setStroke()
@@ -84,6 +106,10 @@ enum StatusIcon {
             let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 5.5, dy: 5.5))
             (refreshing ? NSColor.tertiaryLabelColor : color(level)).setFill()
             dot.fill()
+            if let text {
+                let h = text.size().height
+                text.draw(at: NSPoint(x: 20, y: (18 - h) / 2))
+            }
             return true
         }
         image.isTemplate = false

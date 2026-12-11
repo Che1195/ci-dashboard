@@ -8,10 +8,11 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             ReposSettings(store: store).tabItem { Label("Repos", systemImage: "folder") }
+            HostSettings(store: store).tabItem { Label("Macs", systemImage: "desktopcomputer") }
             LogSettings(store: store).tabItem { Label("Runner logs", systemImage: "doc.text.magnifyingglass") }
             GeneralSettings(store: store).tabItem { Label("General", systemImage: "gearshape") }
         }
-        .frame(width: 580, height: 460)
+        .frame(width: 600, height: 480)
     }
 }
 
@@ -153,6 +154,115 @@ private struct LogSettings: View {
             .buttonStyle(.borderless)
         }
         .padding()
+    }
+}
+
+private struct HostSettings: View {
+    @Bindable var store: DashboardStore
+    @State private var selection: HostConfig.ID?
+    /// Unsaved edits by row, kept while you switch rows; Save or Revert ends one.
+    @State private var drafts: [HostConfig.ID: HostConfig] = [:]
+
+    private func saved(_ id: HostConfig.ID) -> HostConfig? { store.settings.hosts.first { $0.id == id } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("The Macs your runners live on. Health is read over SSH with read-only commands (no sudo, nothing installed); a runner belongs to the Mac whose prefix matches the longest part of its name.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HSplitView {
+                List(selection: $selection) {
+                    ForEach(store.settings.hosts) { host in
+                        VStack(alignment: .leading) {
+                            Text(host.name.isEmpty ? "New Mac" : host.name)
+                            let unsaved = drafts[host.id].map { $0 != host } ?? false
+                            Text((host.isLocal ? "This Mac" : host.host) + (unsaved ? " · not saved" : ""))
+                                .font(.caption).foregroundStyle(unsaved ? Color.orange : Color.secondary)
+                        }
+                        .tag(host.id)
+                    }
+                }
+                .frame(minWidth: 160, maxWidth: 200)
+                Group {
+                    if let id = selection, let host = saved(id) {
+                        HostEditor(
+                            host: host,
+                            draft: Binding(get: { drafts[id] ?? saved(id) ?? host }, set: { drafts[id] = $0 }),
+                            save: {
+                                if let draft = drafts[id], let i = store.settings.hosts.firstIndex(where: { $0.id == id }) {
+                                    store.settings.hosts[i] = draft.cleaned()
+                                }
+                                drafts[id] = nil
+                            },
+                            revert: { drafts[id] = nil })
+                        .id(id)
+                    } else {
+                        Text("Select or add a Mac.").foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(minWidth: 320)
+            }
+            HStack {
+                Button {
+                    let host = HostConfig(name: "New Mac", host: "", runnerPrefixes: [], diskFloorGB: 50, role: "")
+                    store.settings.hosts.append(host)
+                    selection = host.id
+                } label: { Image(systemName: "plus") }
+                Button {
+                    if let id = selection { drafts[id] = nil }
+                    store.settings.hosts.removeAll { $0.id == selection }
+                    selection = nil
+                } label: { Image(systemName: "minus") }
+                .disabled(selection == nil)
+                Spacer()
+                Button("Restore defaults") {
+                    drafts = [:]
+                    selection = nil
+                    store.settings.hosts = HostConfig.defaults
+                }
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding()
+    }
+}
+
+private struct HostEditor: View {
+    let host: HostConfig
+    @Binding var draft: HostConfig
+    let save: () -> Void
+    let revert: () -> Void
+
+    var body: some View {
+        let problem = draft.saveProblem
+        let changed = draft != host
+        Form {
+            TextField("Name", text: $draft.name, prompt: Text("M5 Ultra"))
+            TextField("Role", text: $draft.role, prompt: Text("Primary CI"))
+            TextField("SSH target", text: $draft.host, prompt: Text("empty = this Mac"))
+            TextField("Runner prefixes", text: Binding(
+                get: { draft.runnerPrefixes.joined(separator: ", ") },
+                set: { draft.runnerPrefixes = $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }),
+                      prompt: Text("studio-ultra-, ultra-"))
+            TextField("Disk floor (GB)", value: $draft.diskFloorGB, format: .number)
+            Text("SSH uses your keys and known_hosts only (batch mode, strict host keys). Free space under the floor turns the dashboard orange. Changes apply when you click Save.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if let problem {
+                    Text(problem).font(.caption).foregroundStyle(.red)
+                } else if changed {
+                    Text("Not saved").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Revert", action: revert).disabled(!changed)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!changed || problem != nil)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 

@@ -27,6 +27,9 @@ struct APIRun: Decodable, Sendable, Equatable {
     let created_at: Date
     let run_started_at: Date?
     let html_url: String?
+    /// Only on finished runs (Recent runs); absent from the in-flight lists.
+    var conclusion: String? = nil
+    var updated_at: Date? = nil
 }
 
 struct APIRunList: Decodable, Sendable {

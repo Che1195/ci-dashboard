@@ -24,6 +24,10 @@ final class DashboardStore {
             if settings.refreshSeconds != oldValue.refreshSeconds || settings.hourlyDiscovery != oldValue.hourlyDiscovery {
                 startLoops()
             }
+            if settings.hosts != oldValue.hosts {
+                syncHostStatuses()
+                Task { await refreshTelemetry() }
+            }
         }
     }
     private(set) var dashboard = Dashboard()
@@ -35,6 +39,23 @@ final class DashboardStore {
     private(set) var refreshAttempts = 0
     private var settingsGeneration = 0
     private var refreshAgain = false
+
+    // Fleet
+    /// One per configured Mac, in settings order.
+    private(set) var hostStatuses: [HostStatus] = []
+    /// 15 minutes of CPU and die temperature per Mac, in memory only.
+    private(set) var histories: [UUID: MetricHistory] = [:]
+    private(set) var isReadingTelemetry = false
+    /// The dashboard window is on screen: telemetry is read every 10 s instead of every refresh interval.
+    var windowVisible = false {
+        didSet { if windowVisible != oldValue && !Self.underTests { startTelemetryLoop() } }
+    }
+    private var telemetryLoop: Task<Void, Never>?
+    static let visibleTelemetrySeconds = 10
+
+    /// The latest finished runs across the watched repos.
+    private(set) var recentRuns: [CompletedRun] = []
+    private(set) var recentRunsError: String?
 
     // Discovery
     private(set) var discovered: [String] = []
@@ -88,6 +109,7 @@ final class DashboardStore {
         // Holds the last run saved show from the first frame, not only once the first refresh has finished.
         dashboard = StatusRules.restoredDashboard(
             holds: confirmedHolds, sources: loaded.logSources, repos: loaded.repos, seen: seen, now: Date())
+        syncHostStatuses()
         if settings.notify { askPermission() }
         // The unit-test host launches the app; don't poll GitHub from tests.
         if !Self.underTests { startLoops() }
@@ -104,7 +126,7 @@ final class DashboardStore {
     var overall: OverallStatus { overall(at: Date()) }
 
     func overall(at now: Date) -> OverallStatus {
-        var status = StatusRules.overall(dashboard, now: now)
+        var status = FleetRules.merge(StatusRules.overall(dashboard, now: now), hosts: hostStatuses)
         guard let globalError else { return status }
         status.level = max(status.level, .orange)
         status.reasons.insert(globalError, at: 0)
@@ -133,6 +155,7 @@ final class DashboardStore {
                 try? await Task.sleep(for: .seconds(interval))
             }
         }
+        startTelemetryLoop()
         discoveryLoop?.cancel()
         if settings.hourlyDiscovery {
             discoveryLoop = Task { [weak self] in
@@ -172,7 +195,14 @@ final class DashboardStore {
         async let snaps: [RepoSnapshot] = Self.snapshots(repos, client: ghClient)
         async let logs = LogReader.readAll(sources, runner: runner)
         async let rate = try? ghClient?.rateLimit()
+        // Recent runs fail on their own: they never touch alerts or the status colour.
+        async let recent = Self.recentRuns(repos, client: ghClient)
         let (snapshots, logStatus, rateCore) = await (snaps, logs, rate)
+        let recentResult = await recent
+        if generation == settingsGeneration {
+            recentRuns = recentResult.runs
+            recentRunsError = recentResult.error
+        }
         let now = Date()
         let settingsCurrent = generation == settingsGeneration
         // Log results are recorded even when the settings changed meanwhile, so an unrelated edit (adding a repo)
@@ -245,6 +275,94 @@ final class DashboardStore {
             return out.sorted { $0.0 < $1.0 }.map(\.1)
         }
     }
+
+    /// The newest finished runs across repos. Repos that fail are named in `error`; the rest still show.
+    static func recentRuns(_ repos: [String], client: GitHubClient?) async -> (runs: [CompletedRun], error: String?) {
+        guard let client, !repos.isEmpty else { return ([], nil) }
+        let results = await withTaskGroup(of: (String, Result<[APIRun], Error>).self) { group in
+            for repo in repos.prefix(10) {
+                group.addTask {
+                    do { return (repo, .success(try await client.recentCompletedRuns(repo))) } catch { return (repo, .failure(error)) }
+                }
+            }
+            var out: [(String, Result<[APIRun], Error>)] = []
+            for await item in group { out.append(item) }
+            return out
+        }
+        var ok: [(repo: String, runs: [APIRun])] = []
+        var failed: [String] = []
+        for (repo, result) in results {
+            switch result {
+            case .success(let runs): ok.append((repo, runs))
+            case .failure: failed.append(repo)
+            }
+        }
+        return (FleetRules.recent(ok), failed.isEmpty ? nil : "Recent runs couldn't be read for \(failed.sorted().joined(separator: ", ")).")
+    }
+
+    // MARK: Fleet telemetry
+
+    /// One status per configured host, keeping what is known about hosts that stay.
+    private func syncHostStatuses() {
+        let old = Dictionary(hostStatuses.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        hostStatuses = settings.hosts.map { config in
+            var status = old[config.id] ?? HostStatus(config: config)
+            // A changed SSH target makes old readings someone else's.
+            if status.config.host != config.host { status = HostStatus(config: config) }
+            status.config = config
+            return status
+        }
+        histories = histories.filter { id, _ in settings.hosts.contains { $0.id == id } }
+    }
+
+    private func startTelemetryLoop() {
+        telemetryLoop?.cancel()
+        telemetryLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshTelemetry()
+                guard let self else { return }
+                let seconds = self.windowVisible ? Self.visibleTelemetrySeconds : max(10, self.settings.refreshSeconds)
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+        }
+    }
+
+    /// Reads every Mac at once. Separate from the GitHub refresh, so a slow Mac never holds it up.
+    func refreshTelemetry() async {
+        guard !isReadingTelemetry else { return }
+        isReadingTelemetry = true
+        defer { isReadingTelemetry = false }
+        let hosts = settings.hosts
+        let results = await TelemetryReader.readAll(hosts, runner: commandRunner)
+        applyTelemetry(results, at: Date())
+    }
+
+    /// Records one round of readings (also how tests and previews feed the store).
+    func applyTelemetry(_ results: [UUID: Result<HostTelemetry, TelemetryError>], at now: Date) {
+        for i in hostStatuses.indices {
+            guard let result = results[hostStatuses[i].id] else { continue }
+            hostStatuses[i].lastAttempt = now
+            switch result {
+            case .success(let t):
+                hostStatuses[i].telemetry = t
+                hostStatuses[i].error = nil
+                histories[hostStatuses[i].id, default: MetricHistory()].append(t)
+            case .failure(let error):
+                hostStatuses[i].error = error.message
+            }
+        }
+    }
+
+    #if DEBUG
+    /// Screenshots and previews only: shows the given state without reading anything.
+    func loadPreview(dashboard: Dashboard, recent: [CompletedRun], histories: [UUID: MetricHistory], at now: Date) {
+        self.dashboard = dashboard
+        self.recentRuns = recent
+        self.histories = histories
+        self.lastRefresh = now
+        self.rateLimit = APIRateLimit.Core(limit: 5000, remaining: 4812, reset: 0)
+    }
+    #endif
 
     /// Brings the alert bookkeeping up to date with what a refresh found (see `AlertRules.step`), then hands
     /// macOS the notifications that are due. Runs only inside a refresh, one at a time, and never while an

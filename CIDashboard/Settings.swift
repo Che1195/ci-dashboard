@@ -63,6 +63,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var disabledRunners: [String] = []
     /// Send a notification when something goes red.
     var notify = true
+    /// The Macs in the fleet. Settings saved before hosts existed get the defaults.
+    var hosts: [HostConfig] = HostConfig.defaults
 
     init() {}
 
@@ -75,6 +77,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         hourlyDiscovery = try c.decodeIfPresent(Bool.self, forKey: .hourlyDiscovery) ?? false
         disabledRunners = try c.decodeIfPresent([String].self, forKey: .disabledRunners) ?? []
         notify = try c.decodeIfPresent(Bool.self, forKey: .notify) ?? true
+        hosts = try c.decodeIfPresent([HostConfig].self, forKey: .hosts) ?? HostConfig.defaults
     }
 
     /// Drops repos that repeat an earlier one ignoring case, keeping the first spelling.
