@@ -103,7 +103,7 @@ private struct LogSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Optional. A log lets the dashboard spot a runner that is holding: online but not taking jobs after a failed cleanup. Logs are only read: a file on this Mac, or `ssh <host> tail` on another machine.")
+            Text("Optional. A log lets the dashboard spot a runner that is holding: online but not taking jobs after a failed cleanup. Logs are only read: a file on this Mac, or `ssh -F /dev/null <host> tail` on another machine.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HSplitView {
@@ -306,7 +306,10 @@ private struct LogSourceEditor: View {
         let changed = !draft.readsLike(source)
         Form {
             TextField("Runner name", text: $draft.runnerName, prompt: Text("exactly as GitHub shows it"))
-            TextField("SSH host", text: $draft.host, prompt: Text("empty = a file on this Mac"))
+            TextField("SSH host", text: $draft.host, prompt: Text("empty = this Mac, or user@host / hostname / IP"))
+            Text("SSH reads no ~/.ssh/config: enter user@host, a hostname, or an IP directly, using a default key or ssh-agent and an already-trusted host key in ~/.ssh/known_hosts.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             TextField("Log path", text: $draft.path, prompt: Text("/path/to/runner.log"))
             TextField("Holding when", text: $draft.holdPattern)
             TextField("Cleared when", text: $draft.clearPattern)

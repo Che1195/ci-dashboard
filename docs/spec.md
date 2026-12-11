@@ -32,13 +32,17 @@ local file or runs `ssh <host> tail -n <N> <path>`. A unit test checks that ever
 - **Auth:** the app runs the user's `gh` CLI (`gh api …`), so it holds no token. It finds `gh` in `/opt/homebrew/bin`,
   `/usr/local/bin` or a path set in Settings. If `gh` is missing or not signed in, the dashboard says so.
 - **Runner log sources (optional, per runner name):** a local file path, or `host` + `path` read over SSH
-  (`ssh -o BatchMode=yes -o ConnectTimeout=5`, 8 s overall timeout, last 200 lines). Each source has a *hold pattern*
-  (default `cleanup failed`) and a *clear pattern* (default `cleanup succeeded|waiting for a job|Running job|Listening for Jobs`).
-  The runner is **holding** when the most recent line matching either pattern matches the hold pattern. The last log
-  line shows on the runner row (runner logs carry their own timestamps, which serve as its age). One source per runner
-  name: the first wins. SSH runs with forwarding and `LocalCommand` off, and `tail -n 200 -- '<path>'`; the host's
-  own ssh config (for example a `ProxyCommand`) still applies, as for any `ssh` you run. Local paths must be regular
-  files and are opened without blocking. Log reads that fail show "log unreadable" and never change other status.
+  (`ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=4`, 5 s ssh timeout / 9 s overall deadline, last 200 lines).
+  Each source has a *hold pattern* (default `cleanup failed`) and a *clear pattern* (default
+  `cleanup succeeded|waiting for a job|Running job|Listening for Jobs`). The runner is **holding** when the most recent
+  line matching either pattern matches the hold pattern. The last log line shows on the runner row (runner logs carry
+  their own timestamps, which serve as its age). One source per runner name: the first wins. SSH uses `-F /dev/null`
+  with forwarding, `LocalCommand`, `ProxyCommand`, `KnownHostsCommand`, `UpdateHostKeys`, and `CheckHostIP` off, and
+  runs `tail -n 201 -- '<path>'`. Because `~/.ssh/config` and `/etc/ssh/ssh_config` are not read (`Match exec` hooks
+  never execute), aliases, `User`, `Port`, `ProxyCommand`, and `IdentityFile` entries do not apply: enter `user@host`,
+  a hostname, or an IP directly, using a default identity file or ssh-agent key and an already-trusted host key in
+  `~/.ssh/known_hosts`. Local paths must be regular files and are opened without blocking. Log reads that fail show
+  "log unreadable" and never change other status.
 - **Ephemeral runners** (they vanish from the API between jobs): runners seen in the last 24 h but missing now show as
   *not registered*, greyed, with "last seen", instead of disappearing, unless their own log shows fresh activity
   (see *Log activity* below), which keeps them Busy or Idle while they register again.
@@ -100,9 +104,9 @@ case-insensitive matching name prefix; unmatched runners show under *Other runne
 - Other Macs: one fixed read-only command over
   `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes`. `-F /dev/null` comes first,
   so ssh reads no config file at all (neither `~/.ssh/config` nor the system-wide one) and nothing in one can
-  execute on a poll: a `Match exec` hook runs while ssh parses the file, which no `-o` option can stop. The same
-  hardening as log reading stays on top, plus `UpdateHostKeys=no` and `CheckHostIP=no` (known_hosts is never
-  written) and `KnownHostsCommand=none`, `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no`. So
+  execute on a poll: a `Match exec` hook runs while ssh parses the file, which no `-o` option can stop. Both telemetry
+  and runner-log SSH apply the same hardening (`UpdateHostKeys=no`, `CheckHostIP=no`, `KnownHostsCommand=none`,
+  `ProxyCommand=none`, `LocalCommand=none`, `PermitLocalCommand=no`, `StrictHostKeyChecking=yes`, no forwarding). So
   aliases, users, ports and keys set in `~/.ssh/config` do not apply to telemetry: enter the target as `user@host`,
   or an IP address or hostname, directly, with a key that is a default identity file (`~/.ssh/id_ed25519` and the
   like) or already in the ssh agent, and the host key in `~/.ssh/known_hosts`. The target is

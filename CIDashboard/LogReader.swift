@@ -112,7 +112,7 @@ enum LogReader {
                 }
             }
         }
-        guard !source.path.contains("\n"), !host.contains(" "), !host.hasPrefix("-") else {
+        guard !source.path.contains("\n"), !source.path.contains("\r"), TelemetryReader.isSafeHost(host) else {
             throw GitHubError.failed("Invalid host or path")
         }
         let result = try await runner.run("/usr/bin/ssh", sshArguments(host: host, path: source.path), timeout: sshTimeout)

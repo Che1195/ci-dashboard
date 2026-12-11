@@ -7,7 +7,7 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
     var id = UUID()
     /// The runner's name exactly as GitHub shows it.
     var runnerName = ""
-    /// Empty = a file on this Mac; otherwise an SSH host (as in ~/.ssh/config or user@host).
+    /// Empty = a file on this Mac; otherwise a direct SSH target (`user@host`, hostname or IP; `~/.ssh/config` is not read).
     var host = ""
     var path = ""
     var holdPattern = LogSource.defaultHold
@@ -27,6 +27,11 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
 
     /// Why this source can't be saved as it stands, or nil.
     var saveProblem: String? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespaces)
+        if !trimmedHost.isEmpty, !TelemetryReader.isSafeHost(trimmedHost) {
+            return "SSH host has unsupported characters; use user@host, a hostname, or an IP."
+        }
+        if path.contains("\n") || path.contains("\r") { return "Log path cannot contain newlines." }
         if StatusRules.regex(holdPattern) == nil { return "“Holding when” needs a valid pattern." }
         // Without a clear pattern a hold could never end.
         if StatusRules.regex(clearPattern) == nil { return "“Cleared when” needs a valid pattern." }

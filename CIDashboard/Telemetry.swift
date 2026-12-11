@@ -429,7 +429,7 @@ if ts:print("tdie=%.1f,%.1f,%d"%(sum(ts)/len(ts),max(ts),len(ts)))
     /// keys, no forwarding, and `--` before the host. `-F /dev/null` comes first: neither `~/.ssh/config` nor the
     /// system-wide ssh_config is read, so nothing in them (a `Match exec` hook above all, which ssh runs while it
     /// parses the file, before any `-o` could stop it) can execute on a poll. The `-o` options stay as a second
-    /// layer: the same hardening as `LogReader.sshArguments`, plus known_hosts is never written (`CheckHostIP=no`,
+    /// layer matching `LogReader.sshArguments`: known_hosts is never written (`CheckHostIP=no`,
     /// `UpdateHostKeys=no`) and no command option runs (`KnownHostsCommand`, `ProxyCommand`, `LocalCommand`).
     /// So aliases, users and keys named in ~/.ssh/config do not apply: the target is `user@host`, a hostname or an
     /// address, and the key is a default identity file or one already in the ssh agent.

@@ -687,22 +687,34 @@ final class StatusRulesTests: XCTestCase {
         XCTAssertFalse(try LogReader.localTailResult(path: url.path).complete)
     }
 
-    func testSSHNeverUpdatesKnownHosts() {
+    func testSSHNeverUpdatesKnownHostsOrReadsConfig() {
         let args = LogReader.sshArguments(host: "h", path: "/p")
-        XCTAssertEqual(Array(args.prefix(2)), ["-F", "/dev/null"])
-        for option in [
-            "UpdateHostKeys=no", "StrictHostKeyChecking=yes", "CheckHostIP=no",
-            "KnownHostsCommand=none", "ProxyCommand=none", "LocalCommand=none",
-            "ForkAfterAuthentication=no", "ControlMaster=no"
-        ] {
-            XCTAssertTrue(args.contains(option), option)
-        }
         guard let sep = args.firstIndex(of: "--") else {
             return XCTFail("missing -- separator")
         }
-        XCTAssertLessThan(0, sep)
-        XCTAssertLessThan(args.firstIndex(of: "CheckHostIP=no")!, sep)
-        XCTAssertLessThan(args.firstIndex(of: "KnownHostsCommand=none")!, sep)
+        let prefix = Array(args[..<sep])
+        XCTAssertEqual(Array(prefix.prefix(2)), ["-F", "/dev/null"])
+        XCTAssertEqual(prefix.filter { $0 == "-F" }.count, 1)
+        let optionPairs = stride(from: 2, to: prefix.count - 1, by: 2).compactMap { i -> String? in
+            prefix[i] == "-o" ? prefix[i + 1] : nil
+        }
+        for option in [
+            "BatchMode=yes", "ConnectTimeout=4", "ClearAllForwardings=yes",
+            "PermitLocalCommand=no", "LocalCommand=none", "ProxyCommand=none",
+            "KnownHostsCommand=none", "CheckHostIP=no",
+            "ForwardAgent=no", "ForwardX11=no", "GSSAPIDelegateCredentials=no",
+            "UpdateHostKeys=no", "StrictHostKeyChecking=yes",
+            "ForkAfterAuthentication=no", "ControlMaster=no", "ControlPath=none"
+        ] {
+            XCTAssertTrue(optionPairs.contains(option), "missing -o \(option) before --")
+        }
+        XCTAssertEqual(prefix.last, "-T")
+        XCTAssertEqual(sep, args.count - 3)
+
+        var bad = LogSource(); bad.host = "bad\thost"
+        XCTAssertNotNil(bad.saveProblem)
+        var ok = LogSource(); ok.host = "che@10.10.10.2"
+        XCTAssertNil(ok.saveProblem)
     }
 
     /// Every command the client actually runs, through its real call sites, is `gh api <path>`.
