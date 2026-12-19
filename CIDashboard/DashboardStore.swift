@@ -9,6 +9,7 @@ final class DashboardStore {
             let sourcesChanged = !settings.logSources.readLike(oldValue.logSources)
             guard settings != oldValue || sourcesChanged else { return }
             SettingsStore.save(settings, defaults)
+            guard !isMigratingSettings else { return }
             if settings.repos != oldValue.repos || sourcesChanged
                 || settings.ghPath != oldValue.ghPath || settings.disabledRunners != oldValue.disabledRunners {
                 settingsGeneration += 1
@@ -24,8 +25,16 @@ final class DashboardStore {
                 forgetUnwatchedRepos()
                 dropUnwatchedRecentRuns()
             }
-            if settings.refreshSeconds != oldValue.refreshSeconds || settings.hourlyDiscovery != oldValue.hourlyDiscovery {
-                startLoops()
+            if settings.refreshSeconds != oldValue.refreshSeconds {
+                startRefreshLoop()
+                if !Self.underTests { startTelemetryLoop() }
+            }
+            if settings.hourlyDiscovery != oldValue.hourlyDiscovery {
+                if !settings.hourlyDiscovery {
+                    cancelAutomaticDiscovery()
+                } else if !Self.underTests {
+                    startDiscoveryLoop()
+                }
             }
             if settings.hosts != oldValue.hosts {
                 syncHostStatuses()
@@ -35,13 +44,28 @@ final class DashboardStore {
     }
     private(set) var dashboard = Dashboard()
     private(set) var lastRefresh: Date?
+    /// Separate timestamp for GitHub snapshots so slow or deferred GitHub polling ages independently of logs.
+    private(set) var lastGitHubRefresh: Date?
+    /// Separate timestamp for the latest runner-log read.
+    private(set) var lastLogRefresh: Date?
     private(set) var isRefreshing = false
     private(set) var globalError: String?
     private(set) var rateLimit: APIRateLimit.Core?
+    /// Shared GitHub request budget coordinated across polling, recent runs, and repo discovery.
+    private(set) var budget = GitHubBudget()
+    /// Visible outcome error if `--snapshot-to` failed on this launch.
+    var snapshotError: String?
+    /// Legacy name-only disabled marks that match runners in more than one watched repo and need explicit mapping.
+    private(set) var ambiguousDisabledRunners: [String: [String]] = [:]
+    /// Legacy unqualified log sources that match runners in more than one watched repo and need explicit mapping.
+    private(set) var ambiguousLogSources: [LogSource.ID: [String]] = [:]
     /// Finished refresh attempts, failed ones included.
     private(set) var refreshAttempts = 0
     private var settingsGeneration = 0
     private var refreshAgain = false
+    private var isMigratingSettings = false
+    private var lastGitHubSnapshots: [RepoSnapshot] = []
+    private var lastLogStatuses: [String: LogStatus] = [:]
 
     // Fleet
     /// One per configured Mac, in settings order.
@@ -86,7 +110,13 @@ final class DashboardStore {
     private var clockLoop: Task<Void, Never>?
     private var refreshLoop: Task<Void, Never>?
     private var discoveryLoop: Task<Void, Never>?
+    /// Active automatic hourly-discovery scan (cancelled immediately when `hourlyDiscovery` is disabled).
+    private var autoDiscoveryTask: Task<Void, Never>?
     private let commandRunner: CommandRunning
+    private let clockNow: @Sendable () -> Date
+    private let ghFinder: @Sendable (String) -> String?
+    private let patternMatcher: PatternMatching
+    private let matchBudget: TimeInterval
     /// Where settings, remembered runners and holds are kept (a test passes its own, never the app's).
     private let defaults: UserDefaults
 
@@ -106,11 +136,23 @@ final class DashboardStore {
     private let notifier: Notifying
     private static var underTests: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
 
-    init(commandRunner: CommandRunning = ProcessRunner(), defaults: UserDefaults = .standard,
-         notifier: Notifying? = nil) {
+    init(
+        commandRunner: CommandRunning = ProcessRunner(),
+        defaults: UserDefaults = .standard,
+        notifier: Notifying? = nil,
+        now: @escaping @Sendable () -> Date = Date.init,
+        ghFinder: @escaping @Sendable (String) -> String? = { GHLocator.find(custom: $0) },
+        patternMatcher: PatternMatching = BoundedRegexMatcher(),
+        matchBudget: TimeInterval = StatusRules.defaultMatchBudget
+    ) {
         self.commandRunner = commandRunner
         self.defaults = defaults
         self.notifier = notifier ?? (Self.underTests ? SilentNotifier() : UserNotifier())
+        self.clockNow = now
+        self.ghFinder = ghFinder
+        self.patternMatcher = patternMatcher
+        self.matchBudget = matchBudget
+        self.clock = now()
         var loaded = SettingsStore.load(defaults)
         loaded.repos = AppSettings.uniqueRepos(loaded.repos)
         settings = loaded
@@ -123,7 +165,7 @@ final class DashboardStore {
         pendingOpenings = saved.pending.filter { active[$0] != nil && !saved.announced.contains($0) }
         // Holds the last run saved show from the first frame, not only once the first refresh has finished.
         dashboard = StatusRules.restoredDashboard(
-            holds: confirmedHolds, sources: loaded.logSources, repos: loaded.repos, seen: seen, now: Date())
+            holds: confirmedHolds, sources: loaded.logSources, repos: loaded.repos, seen: seen, now: now())
         syncHostStatuses()
         if settings.notify { askPermission() }
         // The unit-test host launches the app; don't poll GitHub from tests.
@@ -138,7 +180,7 @@ final class DashboardStore {
 
     /// The status now. Queue-age thresholds are re-checked against the clock, so a job crossing 3 or 10 minutes
     /// changes the colour without waiting for the next GitHub refresh.
-    var overall: OverallStatus { overall(at: Date()) }
+    var overall: OverallStatus { overall(at: clockNow()) }
 
     func overall(at now: Date) -> OverallStatus {
         var status = FleetRules.merge(StatusRules.overall(dashboard, now: now), hosts: hostStatuses)
@@ -147,8 +189,11 @@ final class DashboardStore {
         return status
     }
 
+    /// Approved HTTPS hosts for opening job/run links, bound to the active `gh` client environment.
+    var allowedLinkHosts: Set<String> { GitHubLink.allowedHosts() }
+
     private func client() -> GitHubClient? {
-        guard let gh = GHLocator.find(custom: settings.ghPath) else { return nil }
+        guard let gh = ghFinder(settings.ghPath) else { return nil }
         return GitHubClient(ghPath: gh, runner: commandRunner)
     }
 
@@ -157,10 +202,16 @@ final class DashboardStore {
             clockLoop = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(5))
-                    self?.clock = Date()
+                    if let self { self.clock = self.clockNow() }
                 }
             }
         }
+        startRefreshLoop()
+        startTelemetryLoop()
+        startDiscoveryLoop()
+    }
+
+    private func startRefreshLoop() {
         refreshLoop?.cancel()
         let interval = max(10, settings.refreshSeconds)
         refreshLoop = Task { [weak self] in
@@ -171,17 +222,25 @@ final class DashboardStore {
                 try? await Task.sleep(for: .seconds(interval))
             }
         }
-        startTelemetryLoop()
-        discoveryLoop?.cancel()
+    }
+
+    private func startDiscoveryLoop() {
+        cancelAutomaticDiscovery()
         if settings.hourlyDiscovery {
             discoveryLoop = Task { [weak self] in
                 while !Task.isCancelled {
-                    // In a task of its own, like the refresh above: restarting the loop never cuts a search short.
-                    await Task { await self?.discover() }.value
+                    await self?.discover(automatic: true)
                     try? await Task.sleep(for: .seconds(3600))
                 }
             }
         }
+    }
+
+    private func cancelAutomaticDiscovery() {
+        discoveryLoop?.cancel()
+        discoveryLoop = nil
+        autoDiscoveryTask?.cancel()
+        autoDiscoveryTask = nil
     }
 
     /// Refreshes now. A call during a refresh asks for one more pass when it ends, so the latest settings always win.
@@ -200,6 +259,31 @@ final class DashboardStore {
         refreshAttempts += 1
     }
 
+    private static func fetchRateLimit(client: GitHubClient?) async -> Result<APIRateLimit.Core, Error>? {
+        guard let client else { return nil }
+        do { return .success(try await client.rateLimit()) }
+        catch { return .failure(error) }
+    }
+
+    private func alignedSnapshots(for repos: [String]) -> [RepoSnapshot] {
+        let byRepo = Dictionary(lastGitHubSnapshots.map { ($0.repo.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        return repos.map { byRepo[$0.lowercased()] ?? RepoSnapshot.unread($0) }
+    }
+
+    private func holdAlertsAfterLogRead(sourcesRead: [LogSource], settingsCurrent: Bool) -> [Alert] {
+        if settingsCurrent {
+            return AlertRules.holdAlerts(Array(confirmedHolds.keys), sources: settings.logSources)
+        }
+        // Only a hold read from a source that is still exactly as it was can be attributed to that source. A
+        // hold whose source was edited keeps the alert it already had (if any), untouched.
+        let unchanged = Set(sourcesRead.filter { read in settings.logSources.contains { $0.readsLike(read) } }
+            .map(\.runnerKey))
+        return AlertRules.holdAlerts(confirmedHolds.keys.filter(unchanged.contains), sources: settings.logSources)
+            + activeAlerts.values.filter { alert in
+                AlertRules.holdRunner(alert.key).map { confirmedHolds[$0] != nil && !unchanged.contains($0) } ?? false
+            }.sorted { $0.key < $1.key }
+    }
+
     private func refreshOnce() async {
         let generation = settingsGeneration
         // Without gh, GitHub can't be read, but runner logs still can: holds keep showing through a gh outage.
@@ -207,48 +291,101 @@ final class DashboardStore {
         let repos = settings.repos
         let sources = settings.logSources
         let runner = commandRunner
+        let matcher = patternMatcher
+        let budgetLimit = matchBudget
+        let startNow = clockNow()
+        let estimatedCalls = max(1, repos.count * 6 + 1)
+        let githubAllowed = ghClient != nil && budget.canMakeRequest(.polling, estimatedCalls: estimatedCalls, now: startNow)
 
-        // Recent runs fail on their own and in their own task: they never touch alerts or the status colour, and
-        // this refresh (and the next) never waits for them.
-        startRecentRuns(repos, client: ghClient, generation: generation)
-        // A few repos at a time keeps the number of gh processes (and their pipes) bounded.
-        async let snaps: [RepoSnapshot] = Self.snapshots(repos, client: ghClient)
-        async let logs = LogReader.readAll(sources, runner: runner)
-        async let rate = try? ghClient?.rateLimit()
-        let (snapshots, logStatus, rateCore) = await (snaps, logs, rate)
-        let now = Date()
-        let settingsCurrent = generation == settingsGeneration
-        // Log results are recorded even when the settings changed meanwhile, so an unrelated edit (adding a repo)
-        // can't discard a clear line. But only for sources that are still exactly what this refresh read: every
-        // keystroke in the log-source editor is a settings change, and a half-typed path or pattern must neither
-        // end a hold nor start one (see StatusRules.holdsAfterRefresh).
+        // Start GitHub reads concurrently with log reads only when the shared API budget admits them.
+        if githubAllowed {
+            startRecentRuns(repos, client: ghClient, generation: generation)
+        }
+        async let snapsTask: [RepoSnapshot]? = githubAllowed ? Self.snapshots(repos, client: ghClient) : nil
+        async let rateTask: Result<APIRateLimit.Core, Error>? = githubAllowed ? Self.fetchRateLimit(client: ghClient) : nil
+        async let logsTask = LogReader.readAll(sources, runner: runner, matcher: matcher, matchBudget: budgetLimit)
+
+        // Apply accepted log evidence and reconcile hold alerts immediately, without waiting on slow GitHub polling.
+        let logStatus = await logsTask
+        let logNow = clockNow()
+        let logSettingsCurrent = generation == settingsGeneration
+        let hadLogWork = !sources.isEmpty || !confirmedHolds.isEmpty
+            || activeAlerts.keys.contains { AlertRules.holdRunner($0) != nil }
         let sticky = StatusRules.holdsAfterRefresh(
-            logStatus, read: sources, current: settings.logSources, settingsCurrent: settingsCurrent,
-            previous: confirmedHolds, now: now)
+            logStatus, read: sources, current: settings.logSources, settingsCurrent: logSettingsCurrent,
+            previous: confirmedHolds, now: logNow)
         if sticky.holds != confirmedHolds {
             confirmedHolds = sticky.holds
             SettingsStore.saveHolds(confirmedHolds, defaults)
         }
-        // Settings changed while we were fetching: drop the GitHub half of this result and fetch again. What the
-        // logs showed is kept (above), so it is announced too: a hold read here and cleared by the next read would
-        // otherwise never be said. Every confirmed hold counts; GitHub-based problems stay as they were.
-        guard settingsCurrent else {
-            // Only a hold read from a source that is still exactly as it was can be attributed to that source. A
-            // hold whose source was edited keeps the alert it already had (if any), untouched.
-            let unchanged = Set(sources.filter { read in settings.logSources.contains { $0.readsLike(read) } }
-                .map(\.runnerName))
-            let found = AlertRules.holdAlerts(confirmedHolds.keys.filter(unchanged.contains), sources: settings.logSources)
-                + activeAlerts.values.filter { alert in
-                    AlertRules.holdRunner(alert.key).map { confirmedHolds[$0] != nil && !unchanged.contains($0) } ?? false
-                }.sorted { $0.key < $1.key }
-            await updateAlerts(found: found, githubComplete: false)
+        lastLogStatuses = sticky.logs
+        lastLogRefresh = logNow
+        if hadLogWork {
+            dashboard = StatusRules.build(
+                snapshots: alignedSnapshots(for: settings.repos), logs: sticky.logs, seen: seen, now: logNow,
+                disabled: Set(settings.disabledRunners))
+            let holdFound = holdAlertsAfterLogRead(sourcesRead: sources, settingsCurrent: logSettingsCurrent)
+            await updateAlerts(found: holdFound, completeRepos: [], allComplete: false)
+        }
+
+        // Settings changed while logs were being read: drop the GitHub half and fetch again.
+        guard logSettingsCurrent else {
             refreshAgain = true
             return
+        }
+
+        // If GitHub was deferred due to API budget/throttling, keep stale GitHub snapshots & timestamp untouched.
+        if ghClient != nil && !githubAllowed {
+            globalError = budget.reasonIfDeferred(.polling, estimatedCalls: estimatedCalls, now: logNow)
+                ?? budget.deferReason
+            if !hadLogWork {
+                dashboard = StatusRules.build(
+                    snapshots: alignedSnapshots(for: settings.repos), logs: sticky.logs, seen: seen, now: logNow,
+                    disabled: Set(settings.disabledRunners))
+            }
+            lastRefresh = logNow
+            return
+        }
+
+        let (fetchedSnapshots, rateResult) = await (snapsTask, rateTask)
+        let now = clockNow()
+        let settingsCurrent = generation == settingsGeneration
+        guard settingsCurrent else {
+            refreshAgain = true
+            return
+        }
+
+        let snapshots = fetchedSnapshots ?? repos.map(RepoSnapshot.unread)
+        var rateCore: APIRateLimit.Core?
+        var rateThrottle: RateLimitNotice?
+        if let rateResult {
+            switch rateResult {
+            case .success(let core):
+                rateCore = core
+            case .failure(let error):
+                if case GitHubError.rateLimited(let retryAfter, let message) = error {
+                    rateThrottle = RateLimitNotice(retryAfter: retryAfter, message: message)
+                }
+            }
+        }
+        // Record rate-limit and throttle signals into the shared budget.
+        if let rateCore {
+            budget.recordRateLimit(rateCore, estimatedPollingCalls: estimatedCalls, now: now)
+        }
+        if let rateThrottle {
+            budget.recordThrottle(retryAfter: rateThrottle.retryAfter, message: rateThrottle.message, now: now)
+        }
+        for snap in snapshots {
+            if let notice = snap.rateLimited {
+                budget.recordThrottle(retryAfter: notice.retryAfter, message: notice.message, now: now)
+            }
         }
 
         let nothingLoaded = snapshots.allSatisfy { !$0.runnersOK && $0.runs.isEmpty }
         if ghClient == nil {
             globalError = GitHubError.ghNotFound.localizedDescription
+        } else if let deferUntil = budget.deferredUntil, deferUntil > now, let deferReason = budget.deferReason {
+            globalError = deferReason
         } else if rateCore == nil && nothingLoaded {
             // Nothing loaded at all (gh signed out, network down): say it once.
             globalError = "Can't reach GitHub through gh. Check `gh auth status` and the network."
@@ -257,15 +394,23 @@ final class DashboardStore {
         } else {
             globalError = nil
         }
+
         updateSeen(snapshots, now: now)
-        dashboard = StatusRules.build(snapshots: snapshots, logs: sticky.logs, seen: seen, now: now,
+        reconcileLegacyMappings(snapshots: snapshots, now: now)
+        lastGitHubSnapshots = snapshots
+        dashboard = StatusRules.build(snapshots: snapshots, logs: lastLogStatuses, seen: seen, now: now,
                                       disabled: Set(settings.disabledRunners))
-        // GitHub-based problems may only be judged gone when every repo was read in full.
-        let githubComplete = ghClient != nil && snapshots.allSatisfy { $0.error == nil && $0.runnersOK }
-        rateLimit = rateCore
+        // Each GitHub-based alert is reconciled against completeness in its own recorded repo scope.
+        let completeRepos: Set<String> = ghClient == nil ? [] : Set(
+            snapshots.filter { $0.error == nil && $0.runnersOK && $0.runnersComplete }
+                .map { $0.repo.lowercased() }
+        )
+        let allComplete = ghClient != nil && snapshots.allSatisfy { $0.error == nil && $0.runnersOK && $0.runnersComplete }
+        rateLimit = rateCore ?? rateLimit
+        if ghClient != nil { lastGitHubRefresh = now }
         lastRefresh = now
         await updateAlerts(found: AlertRules.alerts(dashboard, sources: settings.logSources, now: now),
-                           githubComplete: githubComplete)
+                           completeRepos: completeRepos, allComplete: allComplete)
     }
 
     /// At the moment the watched repos change: stops showing runs of repos no longer watched, and an error that
@@ -283,8 +428,11 @@ final class DashboardStore {
         recentRunsTask?.cancel()
         recentRunsGeneration = generation
         recentRunsTask = Task { [weak self] in
-            let result = await Self.recentRuns(repos, client: client)
+            let result = await Self.recentRunsWithNotices(repos, client: client)
             guard let self, !Task.isCancelled else { return }
+            if let notice = result.rateLimited {
+                self.budget.recordThrottle(retryAfter: notice.retryAfter, message: notice.message, now: self.clockNow())
+            }
             if generation == self.settingsGeneration {
                 self.recentRuns = result.runs
                 self.recentRunsError = result.error
@@ -306,7 +454,7 @@ final class DashboardStore {
         return await withTaskGroup(of: (Int, RepoSnapshot).self) { group in
             var iterator = repos.enumerated().makeIterator()
             func addNext() -> Bool {
-                guard let (i, repo) = iterator.next() else { return false }
+                guard !Task.isCancelled, let (i, repo) = iterator.next() else { return false }
                 group.addTask { (i, await client.snapshot(repo)) }
                 return true
             }
@@ -323,12 +471,19 @@ final class DashboardStore {
     /// The newest finished runs across every watched repo, a few repos at a time (like `snapshots`). Repos that
     /// fail are named in `error`; the rest still show.
     static func recentRuns(_ repos: [String], client: GitHubClient?) async -> (runs: [CompletedRun], error: String?) {
-        guard let client, !repos.isEmpty else { return ([], nil) }
+        let r = await recentRunsWithNotices(repos, client: client)
+        return (r.runs, r.error)
+    }
+
+    private static func recentRunsWithNotices(_ repos: [String], client: GitHubClient?) async
+        -> (runs: [CompletedRun], error: String?, rateLimited: RateLimitNotice?) {
+        guard let client, !repos.isEmpty else { return ([], nil, nil) }
         let results = await withTaskGroup(of: (String, Result<[APIRun], Error>).self) { group in
             var iterator = repos.makeIterator()
+            var throttled = false
             func addNext() -> Bool {
-                // A replaced fetch starts no more gh calls.
-                guard !Task.isCancelled, let repo = iterator.next() else { return false }
+                // A replaced or throttled fetch starts no more gh calls.
+                guard !Task.isCancelled, !throttled, let repo = iterator.next() else { return false }
                 group.addTask {
                     do { return (repo, .success(try await client.recentCompletedRuns(repo))) } catch { return (repo, .failure(error)) }
                 }
@@ -337,6 +492,10 @@ final class DashboardStore {
             for _ in 0..<recentRunsConcurrency where addNext() {}
             var out: [(String, Result<[APIRun], Error>)] = []
             for await item in group {
+                if case .failure(let error) = item.1, case GitHubError.rateLimited = error {
+                    throttled = true
+                    group.cancelAll()
+                }
                 out.append(item)
                 _ = addNext()
             }
@@ -344,13 +503,20 @@ final class DashboardStore {
         }
         var ok: [(repo: String, runs: [APIRun])] = []
         var failed: [String] = []
+        var rateLimited: RateLimitNotice?
         for (repo, result) in results {
             switch result {
             case .success(let runs): ok.append((repo, runs))
-            case .failure: failed.append(repo)
+            case .failure(let error):
+                if case GitHubError.rateLimited(let retryAfter, let message) = error, rateLimited == nil {
+                    rateLimited = RateLimitNotice(retryAfter: retryAfter, message: message)
+                }
+                failed.append(repo)
             }
         }
-        return (FleetRules.recent(ok), failed.isEmpty ? nil : "Recent runs couldn't be read for \(failed.sorted().joined(separator: ", ")).")
+        return (FleetRules.recent(ok),
+                failed.isEmpty ? nil : "Recent runs couldn't be read for \(failed.sorted().joined(separator: ", ")).",
+                rateLimited)
     }
 
     /// How many repos' recent runs are fetched at once.
@@ -451,6 +617,7 @@ final class DashboardStore {
         self.recentRuns = recent
         self.histories = histories
         self.lastRefresh = now
+        self.lastGitHubRefresh = now
         self.rateLimit = APIRateLimit.Core(limit: 5000, remaining: 4812, reset: 0)
     }
     #endif
@@ -458,14 +625,14 @@ final class DashboardStore {
     /// Brings the alert bookkeeping up to date with what a refresh found (see `AlertRules.step`), then hands
     /// macOS the notifications that are due. Runs only inside a refresh, one at a time, and never while an
     /// earlier hand-over is unfinished, so nothing changes the bookkeeping while macOS is being asked.
-    private func updateAlerts(found: [Alert], githubComplete: Bool) async {
+    private func updateAlerts(found: [Alert], completeRepos: Set<String>, allComplete: Bool) async {
         // macOS answers in milliseconds. If it still hasn't answered for the last notifications, it is stuck: the
         // bookkeeping waits (the next refresh that finds it free catches up) and the dashboard carries on.
         guard delivery == nil else { return }
         let step = AlertRules.step(
             previous: activeAlerts, announced: announced, pending: pendingOpenings, found: found,
-            githubComplete: githubComplete, repos: settings.repos, sources: settings.logSources,
-            notify: settings.notify)
+            completeRepos: completeRepos, allReposComplete: allComplete,
+            repos: settings.repos, sources: settings.logSources, notify: settings.notify)
         activeAlerts = step.active
         announced = step.announced
         pendingOpenings = step.pending
@@ -484,22 +651,23 @@ final class DashboardStore {
         // An opening counts as announced only once macOS has accepted it. The switch is read again each time: it
         // can be turned off while macOS is being asked.
         // Each item is checked again just before it is sent (and inside `post`, after macOS answers about
-        // permission): a newer refresh or a settings edit may have changed things while an earlier one was sent.
+        // permission), carrying the exact captured alert (including its exact LogSource) through submission and
+        // acceptance so an edit mid-authorization cannot attribute an opening to an obsolete source.
         for key in pendingOpenings where sighted.contains(key) {
-            guard stillWanted(key, cleared: false), let alert = activeAlerts[key] else { continue }
+            guard let alert = activeAlerts[key], stillWanted(alert, cleared: false) else { continue }
             let sent = await notifier.post(alert, cleared: false) { [weak self] in
-                self?.stillWanted(key, cleared: false) ?? false
+                self?.stillWanted(alert, cleared: false) ?? false
             }
-            // Counted only if this is still the same waiting opening (an edit meanwhile may have dropped it).
-            guard sent, pendingOpenings.contains(key), activeAlerts[key] != nil else { continue }
+            // Revalidate exact waiting alert and source before recording acceptance.
+            guard sent, stillWanted(alert, cleared: false) else { continue }
             pendingOpenings.removeAll { $0 == key }
             announced.insert(key)
             saveAlerts()
         }
         // Each of these had its opening accepted in an earlier refresh, so an opening always comes first.
-        for alert in cleared where stillWanted(alert.key, cleared: true) {
+        for alert in cleared where stillWanted(alert, cleared: true) {
             _ = await notifier.post(alert, cleared: true) { [weak self] in
-                self?.stillWanted(alert.key, cleared: true) ?? false
+                self?.stillWanted(alert, cleared: true) ?? false
             }
         }
     }
@@ -531,28 +699,37 @@ final class DashboardStore {
         saveAlerts()
     }
 
-    /// Whether a notification about `key` still makes sense right now: notifications on, the problem still being
-    /// tracked and watched, and (for an opening) still red on the dashboard; (for a clear) not red again.
-    private func stillWanted(_ key: String, cleared: Bool) -> Bool {
+    /// Whether a notification about `alert` still makes sense right now: notifications on, the problem still being
+    /// tracked and watched with the exact same source (for holds), and (for an opening) still red on the dashboard;
+    /// (for a clear) not red again.
+    private func stillWanted(_ alert: Alert, cleared: Bool) -> Bool {
         guard settings.notify else { return false }
+        let key = alert.key
         // A hold is judged by the latest accepted log evidence (confirmedHolds), which a refresh whose GitHub half
         // was dropped still updates; the dashboard may still show the hold such a refresh saw end.
         let hold = AlertRules.holdRunner(key)
         let redNow = hold.map { confirmedHolds[$0] != nil } ?? currentAlertKeys().contains(key)
         if cleared { return !redNow }
-        guard pendingOpenings.contains(key), let alert = activeAlerts[key], redNow else { return false }
+        guard pendingOpenings.contains(key), let current = activeAlerts[key], redNow else { return false }
+        let readable = LogReader.uniqueSources(settings.logSources)
         if let hold {
-            // An opening needs a log that is still read for that runner (whichever it is now).
-            return LogReader.uniqueSources(settings.logSources).contains { $0.runnerName == hold }
+            if case .source(let captured)? = alert.scope {
+                // Exact source revalidation: both the live configuration and active alert must still match `captured`.
+                guard case .source(let activeSource)? = current.scope, activeSource.readsLike(captured) else {
+                    return false
+                }
+                return readable.first { $0.runnerKey == captured.runnerKey }?.readsLike(captured) == true
+            }
+            return readable.contains { $0.runnerKey == hold }
         }
         guard alert.scope != nil else { return true }
         return AlertRules.watchedScope(alert, repos: Set(settings.repos.map { $0.lowercased() }),
-                                       readable: LogReader.uniqueSources(settings.logSources)) != nil
+                                       readable: readable) != nil
     }
 
     /// What is red on the dashboard now, holds included (also ones a stale refresh kept but didn't show).
     private func currentAlertKeys() -> Set<String> {
-        Set(AlertRules.alerts(dashboard, sources: settings.logSources, now: Date()).map(\.key))
+        Set(AlertRules.alerts(dashboard, sources: settings.logSources, now: clockNow()).map(\.key))
             .union(confirmedHolds.keys.map { "hold:\($0)" })
     }
 
@@ -562,7 +739,7 @@ final class DashboardStore {
         if save != SettingsStore.loadAlerts(defaults) { SettingsStore.saveAlerts(save, defaults) }
     }
 
-    /// Marks a runner as parked on purpose, or not.
+    /// Marks a runner as parked on purpose, or not (legacy name-only overload).
     func setDisabled(_ name: String, _ on: Bool) {
         let key = name.lowercased()
         var list = settings.disabledRunners.filter { $0 != key }
@@ -571,6 +748,111 @@ final class DashboardStore {
     }
 
     func isDisabled(_ name: String) -> Bool { settings.disabledRunners.contains(name.lowercased()) }
+
+    /// Marks a specific repo's runner as parked on purpose, or not, without affecting same-name runners in other repos.
+    func setDisabled(repo: String, name: String, _ on: Bool) {
+        let key = RunnerKey.disabledKey(repo: repo, name: name)
+        let legacyKey = name.lowercased()
+        var list = settings.disabledRunners.filter { $0 != key }
+        if !on && ambiguousDisabledRunners[legacyKey] == nil {
+            list.removeAll { $0 == legacyKey }
+        }
+        if on { list.append(key); list.sort() }
+        settings.disabledRunners = list
+    }
+
+    func isDisabled(repo: String, name: String) -> Bool {
+        let key = RunnerKey.disabledKey(repo: repo, name: name)
+        if settings.disabledRunners.contains(key) { return true }
+        let legacyKey = name.lowercased()
+        guard ambiguousDisabledRunners[legacyKey] == nil else { return false }
+        return settings.disabledRunners.contains(legacyKey)
+    }
+
+    /// Explicitly resolves an ambiguous legacy disabled-runner entry to a single repo.
+    func assignDisabledRunner(_ legacyName: String, toRepo repo: String) {
+        let legacyKey = legacyName.lowercased()
+        let qualified = RunnerKey.disabledKey(repo: repo, name: legacyName)
+        var list = settings.disabledRunners.filter { $0 != legacyKey && $0 != qualified }
+        list.append(qualified)
+        list.sort()
+        ambiguousDisabledRunners[legacyKey] = nil
+        settings.disabledRunners = list
+    }
+
+    /// Explicitly resolves an ambiguous legacy log source to a single repo.
+    func assignLogSource(_ id: LogSource.ID, toRepo repo: String) {
+        guard let i = settings.logSources.firstIndex(where: { $0.id == id }) else { return }
+        ambiguousLogSources[id] = nil
+        settings.logSources[i].repo = repo.lowercased()
+    }
+
+    /// Migrates legacy name-only disabled marks and log sources when observed runners map them uniquely to one repo,
+    /// and records any ambiguous mappings so the user can assign them explicitly.
+    private func reconcileLegacyMappings(snapshots: [RepoSnapshot], now: Date) {
+        let resolution = StatusRules.resolveLegacyMappings(
+            repos: settings.repos, snapshots: snapshots, seen: seen,
+            logSources: settings.logSources, disabledRunners: settings.disabledRunners, now: now)
+        ambiguousDisabledRunners = resolution.ambiguousDisabled
+        ambiguousLogSources = resolution.ambiguousLogSources
+        guard !resolution.migratedDisabled.isEmpty || !resolution.migratedLogSources.isEmpty else { return }
+
+        var updated = settings
+        if !resolution.migratedDisabled.isEmpty {
+            var next = Set<String>()
+            for entry in updated.disabledRunners {
+                if let repo = resolution.migratedDisabled[entry] {
+                    next.insert(RunnerKey.disabledKey(repo: repo, name: entry))
+                } else {
+                    next.insert(entry)
+                }
+            }
+            updated.disabledRunners = next.sorted()
+        }
+
+        var holdsChanged = false
+        var alertsChanged = false
+        if !resolution.migratedLogSources.isEmpty {
+            for i in updated.logSources.indices {
+                let id = updated.logSources[i].id
+                guard let repo = resolution.migratedLogSources[id] else { continue }
+                let oldKey = updated.logSources[i].runnerKey
+                updated.logSources[i].repo = repo
+                let newKey = updated.logSources[i].runnerKey
+                guard oldKey != newKey else { continue }
+
+                if let since = confirmedHolds.removeValue(forKey: oldKey) {
+                    confirmedHolds[newKey] = confirmedHolds[newKey] ?? since
+                    holdsChanged = true
+                }
+                if let log = lastLogStatuses.removeValue(forKey: oldKey) {
+                    lastLogStatuses[newKey] = lastLogStatuses[newKey] ?? log
+                }
+                let oldAlertKey = "hold:\(oldKey)"
+                let newAlertKey = "hold:\(newKey)"
+                if var alert = activeAlerts.removeValue(forKey: oldAlertKey) {
+                    let display = RunnerKey.displayName(newKey)
+                    alert = Alert(
+                        key: newAlertKey,
+                        title: "\(display) is holding",
+                        body: alert.body,
+                        clearedTitle: "\(display) is no longer holding",
+                        scope: .source(updated.logSources[i]))
+                    activeAlerts[newAlertKey] = alert
+                    if announced.remove(oldAlertKey) != nil { announced.insert(newAlertKey) }
+                    pendingOpenings = pendingOpenings.map { $0 == oldAlertKey ? newAlertKey : $0 }
+                    if sighted.remove(oldAlertKey) != nil { sighted.insert(newAlertKey) }
+                    alertsChanged = true
+                }
+            }
+        }
+
+        isMigratingSettings = true
+        settings = updated
+        isMigratingSettings = false
+        if holdsChanged { SettingsStore.saveHolds(confirmedHolds, defaults) }
+        if alertsChanged { saveAlerts() }
+    }
 
     private func updateSeen(_ snapshots: [RepoSnapshot], now: Date) {
         // Keyed case-insensitively by repo (GitHub names are); the newest sighting wins.
@@ -591,38 +873,116 @@ final class DashboardStore {
     }
 
     /// Suggests owned repos with at least one self-hosted runner. Never adds them by itself.
-    func discover() async {
+    /// When `automatic` is true, disabling `settings.hourlyDiscovery` cancels the active scan, stops scheduling
+    /// further repo checks, and discards partial results. Manual discovery (`automatic: false`) stays independent.
+    func discover(automatic: Bool = false) async {
+        if automatic {
+            guard settings.hourlyDiscovery, !isDiscovering else { return }
+            let task: Task<Void, Never> = Task { [weak self] in
+                guard let self else { return }
+                await self.performDiscovery(automatic: true)
+            }
+            autoDiscoveryTask = task
+            await task.value
+            if autoDiscoveryTask == task { autoDiscoveryTask = nil }
+            return
+        }
+        // If an automatic scan was just cancelled, let it unwind before starting a manual scan.
+        if let pendingAuto = autoDiscoveryTask, pendingAuto.isCancelled {
+            await pendingAuto.value
+        }
+        await performDiscovery(automatic: false)
+    }
+
+    private func performDiscovery(automatic: Bool) async {
+        enum RepoCheckResult: Sendable {
+            case found(Bool)
+            case failed
+            case rateLimited(RateLimitNotice)
+            case cancelled
+        }
         guard !isDiscovering else { return }
+        guard !Task.isCancelled, (!automatic || settings.hourlyDiscovery) else { return }
         guard let client = client() else {
             discoveryError = GitHubError.ghNotFound.localizedDescription
+            return
+        }
+        let startNow = clockNow()
+        guard budget.canMakeRequest(.discovery, estimatedCalls: 101, now: startNow) else {
+            discoveryError = budget.reasonIfDeferred(.discovery, estimatedCalls: 101, now: startNow)
+                ?? "GitHub API budget is low; discovery deferred until reset."
             return
         }
         isDiscovering = true
         defer { isDiscovering = false }
         do {
+            try Task.checkCancellation()
             let owned = try await client.ownedRepos().filter { $0.archived != true }.map(\.full_name)
-            // Each result: (repo, has runners?) or (repo, nil) when the check failed.
-            let results: [(String, Bool?)] = await withTaskGroup(of: (String, Bool?).self) { group in
+            guard !Task.isCancelled, (!automatic || settings.hourlyDiscovery) else { return }
+            var rateNotice: RateLimitNotice?
+            // Each result: (repo, RepoCheckResult). Stops scheduling immediately on cancellation or rate limit.
+            let results: [(String, RepoCheckResult)] = await withTaskGroup(of: (String, RepoCheckResult).self) { group in
                 var iterator = owned.makeIterator()
                 var active = 0
+                var throttled = false
                 func addNext() -> Bool {
-                    guard let repo = iterator.next() else { return false }
-                    group.addTask { (repo, (try? await client.selfHostedRunnerCount(repo)).map { $0 > 0 }) }
+                    guard !Task.isCancelled, !throttled, let repo = iterator.next() else { return false }
+                    group.addTask {
+                        guard !Task.isCancelled else { return (repo, .cancelled) }
+                        do {
+                            let count = try await client.selfHostedRunnerCount(repo)
+                            return (repo, .found(count > 0))
+                        } catch is CancellationError {
+                            return (repo, .cancelled)
+                        } catch GitHubError.rateLimited(let retryAfter, let message) {
+                            return (repo, .rateLimited(RateLimitNotice(retryAfter: retryAfter, message: message)))
+                        } catch {
+                            return (repo, .failed)
+                        }
+                    }
                     return true
                 }
                 while active < 6, addNext() { active += 1 }
-                var out: [(String, Bool?)] = []
+                var out: [(String, RepoCheckResult)] = []
                 for await result in group {
+                    if case .rateLimited(let notice) = result.1 {
+                        throttled = true
+                        if rateNotice == nil { rateNotice = notice }
+                        group.cancelAll()
+                    }
                     out.append(result)
-                    _ = addNext()
+                    if Task.isCancelled {
+                        group.cancelAll()
+                    } else {
+                        _ = addNext()
+                    }
                 }
                 return out
             }
-            discovered = results.filter { $0.1 == true }.map(\.0).sorted()
-            let failed = results.filter { $0.1 == nil }.count
+            guard !Task.isCancelled, (!automatic || settings.hourlyDiscovery) else { return }
+            if let rateNotice {
+                budget.recordThrottle(retryAfter: rateNotice.retryAfter, message: rateNotice.message, now: clockNow())
+                discoveryError = budget.deferReason ?? rateNotice.message
+                return
+            }
+            discovered = results.compactMap { repo, outcome in
+                if case .found(true) = outcome { return repo }
+                return nil
+            }.sorted()
+            let failed = results.filter {
+                if case .failed = $0.1 { return true }
+                return false
+            }.count
             discoveryError = failed > 0 ? "\(failed) repo\(failed == 1 ? "" : "s") couldn't be checked." : nil
-            lastDiscovery = Date()
+            lastDiscovery = clockNow()
+        } catch is CancellationError {
+            return
+        } catch GitHubError.rateLimited(let retryAfter, let message) {
+            guard !Task.isCancelled, (!automatic || settings.hourlyDiscovery) else { return }
+            budget.recordThrottle(retryAfter: retryAfter, message: message, now: clockNow())
+            discoveryError = budget.deferReason ?? message
         } catch {
+            guard !Task.isCancelled, (!automatic || settings.hourlyDiscovery) else { return }
             discoveryError = error.localizedDescription
         }
     }

@@ -27,7 +27,8 @@ enum AlertRules {
     /// The red problems on a dashboard: a runner holding, jobs no online runner can take, a long queue.
     static func alerts(_ dash: Dashboard, sources: [LogSource], now: Date) -> [Alert] {
         var out = holdAlerts(
-            dash.lanes.flatMap(\.runners).filter { $0.state == .holding }.map(\.name) + dash.unplacedHolds,
+            dash.lanes.flatMap(\.runners).filter { $0.state == .holding }.map { $0.logKey ?? $0.name }
+                + dash.unplacedHolds,
             sources: sources)
         func repos(_ jobs: [JobInfo]) -> Alert.Scope { .repos(Set(jobs.map { $0.repo.lowercased() }).sorted()) }
         for (needs, count) in dash.stranded.sorted(by: { $0.key < $1.key }) {
@@ -47,18 +48,19 @@ enum AlertRules {
         return out
     }
 
-    /// One alert per holding runner, scoped to the log source that is read for it now.
-    static func holdAlerts(_ names: [String], sources: [LogSource]) -> [Alert] {
+    /// One alert per holding runner key, scoped to the log source that is read for it now.
+    static func holdAlerts(_ keys: [String], sources: [LogSource]) -> [Alert] {
         let readable = LogReader.uniqueSources(sources)
-        return Set(names).sorted().map { name in
-            Alert(key: "hold:\(name)", title: "\(name) is holding",
-                  body: "Online but not taking jobs after a failed cleanup.",
-                  clearedTitle: "\(name) is no longer holding",
-                  scope: readable.first { $0.runnerName == name }.map(Alert.Scope.source))
+        return Set(keys).sorted().map { key in
+            let display = RunnerKey.displayName(key)
+            return Alert(key: "hold:\(key)", title: "\(display) is holding",
+                         body: "Online but not taking jobs after a failed cleanup.",
+                         clearedTitle: "\(display) is no longer holding",
+                         scope: readable.first { $0.runnerKey == key }.map(Alert.Scope.source))
         }
     }
 
-    /// The runner a `hold:` key names, or nil for other keys.
+    /// The runner key a `hold:` alert identifies, or nil for other keys.
     static func holdRunner(_ key: String) -> String? {
         key.hasPrefix("hold:") ? String(key.dropFirst(5)) : nil
     }
@@ -70,7 +72,7 @@ enum AlertRules {
             let kept = list.filter(watched.contains)
             return kept.isEmpty ? nil : .repos(kept)
         case .source(let source)?:
-            let current = readable.first { $0.runnerName == source.runnerName }
+            let current = readable.first { $0.runnerKey == source.runnerKey }
             return current?.readsLike(source) == true ? alert.scope : nil
         case nil:
             return nil
@@ -101,12 +103,29 @@ enum AlertRules {
     ///   relaunches alike.
     /// - Problems are tracked while notifications are off (`notify` false), so turning them on doesn't replay
     ///   what is already red; openings still waiting then are dropped for good.
+    /// Convenience overload treating every watched repo as either completely read or unreadable together.
     static func step(previous: [String: Alert], announced: Set<String>, pending: [String], found: [Alert],
                      githubComplete: Bool, repos: [String], sources: [LogSource], notify: Bool) -> Step {
+        let watched = Set(repos.map { $0.lowercased() }).union(found.flatMap { alert -> [String] in
+            if case .repos(let list)? = alert.scope { list } else { [] }
+        })
+        return step(
+            previous: previous, announced: announced, pending: pending, found: found,
+            completeRepos: githubComplete ? watched : [], allReposComplete: githubComplete,
+            repos: repos, sources: sources, notify: notify)
+    }
+
+    /// One refresh's worth of alert bookkeeping, reconciling each GitHub-based alert against completeness in its
+    /// own recorded repo scope (`completeRepos`). Older alerts with unknown scope (`scope == nil`) are handled
+    /// conservatively using `allReposComplete`.
+    static func step(previous: [String: Alert], announced: Set<String>, pending: [String], found: [Alert],
+                     completeRepos: Set<String>, allReposComplete: Bool,
+                     repos: [String], sources: [LogSource], notify: Bool) -> Step {
         // A repo this very read shows a problem in is being watched, whatever `repos` says.
         let watched = Set(repos.map { $0.lowercased() }).union(found.flatMap { alert -> [String] in
             if case .repos(let list)? = alert.scope { list } else { [] }
         })
+        let complete = Set(completeRepos.map { $0.lowercased() })
         let readable = LogReader.uniqueSources(sources)
         func stillWatched(_ alert: Alert) -> Alert.Scope? { watchedScope(alert, repos: watched, readable: readable) }
 
@@ -124,11 +143,13 @@ enum AlertRules {
                     // ended. One not yet announced follows the source that shows it now, so editing that log while
                     // its opening waits for permission doesn't strand the opening.
                     if announced.contains(alert.key) || alert.scope == nil { alert.scope = old.scope }
-                } else if !githubComplete {
-                    // A repo that couldn't be read now may still have its part of the problem.
-                    if case .repos(let before)? = stillWatched(old), case .repos(let now)? = alert.scope {
-                        alert.scope = .repos(Set(before + now).sorted())
-                    } else {
+                } else {
+                    // Keep only prior scoped repos that couldn't be read completely on this refresh; repos that
+                    // read completely and no longer show the problem drop out of the scope.
+                    if case .repos(let before)? = stillWatched(old), case .repos(let nowRepos)? = alert.scope {
+                        let unreadBefore = before.filter { !complete.contains($0) }
+                        alert.scope = .repos(Set(unreadBefore + nowRepos).sorted())
+                    } else if !allReposComplete {
                         alert.scope = nil
                     }
                 }
@@ -137,10 +158,16 @@ enum AlertRules {
             }
             active[alert.key] = alert
         }
-        if !githubComplete {
-            // Not seen, but not seen to be gone either: GitHub-based problems stay, for the repos still watched.
-            for var old in previous.values where active[old.key] == nil && holdRunner(old.key) == nil {
-                if old.scope != nil { old.scope = stillWatched(old) }
+        // Unseen GitHub-based problems stay only when at least one repo in their recorded scope wasn't read
+        // completely (or when their scope is unknown and not all repos were read completely).
+        for var old in previous.values where active[old.key] == nil && holdRunner(old.key) == nil {
+            if case .repos(let oldRepos)? = stillWatched(old) {
+                let unread = oldRepos.filter { !complete.contains($0) }
+                if !unread.isEmpty {
+                    old.scope = .repos(unread)
+                    active[old.key] = old
+                }
+            } else if old.scope == nil && !allReposComplete {
                 active[old.key] = old
             }
         }

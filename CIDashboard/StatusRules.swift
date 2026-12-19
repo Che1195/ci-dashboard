@@ -1,5 +1,82 @@
 import Foundation
 
+enum MatchOutcome: Sendable, Equatable {
+    case matched
+    case notMatched
+    case overBudget
+}
+
+enum HoldEvaluation: Sendable, Equatable {
+    case holding
+    case clear
+    case unknown
+    case overBudget
+
+    var holdingBool: Bool? {
+        switch self {
+        case .holding: true
+        case .clear: false
+        case .unknown, .overBudget: nil
+        }
+    }
+}
+
+protocol PatternMatching: Sendable {
+    func matches(_ regex: NSRegularExpression, in line: String, deadline: Date) -> MatchOutcome
+}
+
+/// Evaluates `NSRegularExpression` with a strict line-length ceiling and ICU `.reportProgress` deadline/step abort,
+/// so a pathological pattern or huge line cannot stall log evaluation past its work budget.
+struct BoundedRegexMatcher: PatternMatching {
+    static let defaultMaxLineUTF16 = 32_768
+    /// Safety step ceiling on ICU progress callbacks (ICU reports progress frequently on normal long lines).
+    static let defaultMaxProgressChecks = 50_000
+
+    let maxLineUTF16: Int
+    let maxProgressChecks: Int
+
+    init(maxLineUTF16: Int = defaultMaxLineUTF16, maxProgressChecks: Int = defaultMaxProgressChecks) {
+        self.maxLineUTF16 = maxLineUTF16
+        self.maxProgressChecks = maxProgressChecks
+    }
+
+    func matches(_ regex: NSRegularExpression, in line: String, deadline: Date) -> MatchOutcome {
+        if Date() >= deadline || line.utf16.count > maxLineUTF16 { return .overBudget }
+        let range = NSRange(line.startIndex..., in: line)
+        var outcome: MatchOutcome = .notMatched
+        var checks = 0
+        regex.enumerateMatches(in: line, options: [.reportProgress], range: range) { result, flags, stop in
+            if flags.contains(.progress) {
+                checks += 1
+                if checks >= maxProgressChecks || (checks & 0x3F) == 0 && Date() >= deadline {
+                    outcome = .overBudget
+                    stop.pointee = true
+                }
+                return
+            }
+            if result != nil {
+                outcome = .matched
+                stop.pointee = true
+            }
+        }
+        return outcome
+    }
+}
+
+/// Resolution of legacy name-only `disabledRunners` and `logSources` against observed runners across watched repos.
+struct LegacyMappingResolution: Equatable, Sendable {
+    /// Legacy lowercased runner name → unique target repo (lowercased).
+    var migratedDisabled: [String: String] = [:]
+    /// Legacy lowercased runner name → sorted candidate repos when more than one repo has that runner name.
+    var ambiguousDisabled: [String: [String]] = [:]
+    /// Legacy unqualified `LogSource.ID` → unique target repo (lowercased).
+    var migratedLogSources: [LogSource.ID: String] = [:]
+    /// Legacy unqualified `LogSource.ID` → sorted candidate repos when more than one repo has that runner name.
+    var ambiguousLogSources: [LogSource.ID: [String]] = [:]
+
+    var hasAmbiguity: Bool { !ambiguousDisabled.isEmpty || !ambiguousLogSources.isEmpty }
+}
+
 /// Pure rules: everything here is unit-tested and has no I/O.
 enum StatusRules {
     /// Labels every runner carries; they never define a lane.
@@ -76,17 +153,42 @@ enum StatusRules {
         return nil
     }
 
+    static let defaultMatchBudget: TimeInterval = 0.5
+
     /// Holding = the most recent line matching either pattern matches the hold pattern.
-    /// Returns nil when no line matches either (unknown).
-    static func isHolding(lines: [String], holdPattern: String, clearPattern: String) -> Bool? {
-        guard let hold = regex(holdPattern) else { return nil }
+    /// Returns `.unknown` when no line matches either, or `.overBudget` when evaluation exceeds its work budget
+    /// (so over-budget input can never clear an existing hold).
+    static func evaluateHolding(
+        lines: [String],
+        holdPattern: String,
+        clearPattern: String,
+        budget: TimeInterval = defaultMatchBudget,
+        matcher: PatternMatching = BoundedRegexMatcher()
+    ) -> HoldEvaluation {
+        guard let hold = regex(holdPattern) else { return .unknown }
         let clear = regex(clearPattern)
+        let deadline = Date().addingTimeInterval(max(0, budget))
         for line in lines.reversed() {
-            let range = NSRange(line.startIndex..., in: line)
-            if hold.firstMatch(in: line, range: range) != nil { return true }
-            if let clear, clear.firstMatch(in: line, range: range) != nil { return false }
+            switch matcher.matches(hold, in: line, deadline: deadline) {
+            case .matched: return .holding
+            case .overBudget: return .overBudget
+            case .notMatched: break
+            }
+            if let clear {
+                switch matcher.matches(clear, in: line, deadline: deadline) {
+                case .matched: return .clear
+                case .overBudget: return .overBudget
+                case .notMatched: break
+                }
+            }
         }
-        return nil
+        return .unknown
+    }
+
+    /// Holding = the most recent line matching either pattern matches the hold pattern.
+    /// Returns nil when no line matches either (unknown) or matching exceeded its work budget.
+    static func isHolding(lines: [String], holdPattern: String, clearPattern: String) -> Bool? {
+        evaluateHolding(lines: lines, holdPattern: holdPattern, clearPattern: clearPattern).holdingBool
     }
 
     /// A confirmed hold stays until the log shows a clear line. A read that fails, times out, or no longer contains
@@ -118,9 +220,9 @@ enum StatusRules {
                   error: "still holding: last confirmed \(Format.duration(now.timeIntervalSince(since))) ago (\(why))")
     }
 
-    /// Runners the settings name in a log source row, whether or not the row can be read yet (no path).
+    /// Canonical runner keys named in a log source row, whether or not the row can be read yet (no path).
     static func namedRunners(_ sources: [LogSource]) -> Set<String> {
-        Set(sources.map(\.runnerName).filter { !$0.isEmpty })
+        Set(sources.filter { !$0.runnerName.isEmpty }.map(\.runnerKey))
     }
 
     /// Applies one refresh's log results to the confirmed holds, trusting only what the current settings back.
@@ -136,9 +238,9 @@ enum StatusRules {
         previous: [String: Date], now: Date
     ) -> (logs: [String: LogStatus], holds: [String: Date]) {
         var wasRead: [String: LogSource] = [:]
-        for source in LogReader.uniqueSources(read) { wasRead[source.runnerName] = source }
+        for source in LogReader.uniqueSources(read) { wasRead[source.runnerKey] = source }
         let unchanged = LogReader.uniqueSources(current)
-            .filter { wasRead[$0.runnerName]?.readsLike($0) == true }.map(\.runnerName)
+            .filter { wasRead[$0.runnerKey]?.readsLike($0) == true }.map(\.runnerKey)
         let judged = Set(unchanged)
         var result = stickyHolds(logs.filter { judged.contains($0.key) }, configured: unchanged, previous: previous, now: now)
         let named = namedRunners(current)
@@ -151,6 +253,54 @@ enum StatusRules {
             }
         }
         return result
+    }
+
+    /// Resolves legacy name-only `disabledRunners` and `logSources` (with empty `repo`) against observed runners
+    /// in watched repos. Unique mappings are returned for migration; ambiguous ones are reported so the user can
+    /// choose the target repo explicitly.
+    static func resolveLegacyMappings(
+        repos: [String],
+        snapshots: [RepoSnapshot],
+        seen: [SeenRunner],
+        logSources: [LogSource],
+        disabledRunners: [String],
+        now: Date
+    ) -> LegacyMappingResolution {
+        let watched = Set(repos.map { $0.lowercased() }).union(snapshots.map { $0.repo.lowercased() })
+        var reposByName: [String: Set<String>] = [:]
+        var reposByLowerName: [String: Set<String>] = [:]
+        for snap in snapshots {
+            let repo = snap.repo.lowercased()
+            for r in snap.runners {
+                reposByName[r.name, default: []].insert(repo)
+                reposByLowerName[r.name.lowercased(), default: []].insert(repo)
+            }
+        }
+        for s in seen where now.timeIntervalSince(s.lastSeen) < rememberRunnersFor && watched.contains(s.repo.lowercased()) {
+            let repo = s.repo.lowercased()
+            reposByName[s.name, default: []].insert(repo)
+            reposByLowerName[s.name.lowercased(), default: []].insert(repo)
+        }
+
+        var resolution = LegacyMappingResolution()
+        for entry in disabledRunners {
+            guard RunnerKey.parse(entry).repo == nil else { continue }
+            let candidates = reposByLowerName[entry.lowercased()] ?? []
+            if candidates.count == 1, let only = candidates.first {
+                resolution.migratedDisabled[entry] = only
+            } else if candidates.count > 1 {
+                resolution.ambiguousDisabled[entry] = candidates.sorted()
+            }
+        }
+        for source in logSources where source.normalizedRepo.isEmpty && !source.runnerName.isEmpty {
+            let candidates = reposByName[source.runnerName] ?? []
+            if candidates.count == 1, let only = candidates.first {
+                resolution.migratedLogSources[source.id] = only
+            } else if candidates.count > 1 {
+                resolution.ambiguousLogSources[source.id] = candidates.sorted()
+            }
+        }
+        return resolution
     }
 
     /// What to show at launch, before anything has been read: the holds the last run saved, for runners a log source
@@ -225,15 +375,44 @@ enum StatusRules {
         // Runner names that more than one watched repo has, live or remembered (remembered from a watched repo only). Remembered runners count so that a
         // runner between ephemeral registrations, or a repo whose runner list failed to load, can't hide a clash.
         var reposByName: [String: Set<String>] = [:]
+        var reposByLowerName: [String: Set<String>] = [:]
         for snap in snapshots {
             let repo = snap.repo.lowercased()
-            for r in snap.runners { reposByName[r.name, default: []].insert(repo) }
+            for r in snap.runners {
+                reposByName[r.name, default: []].insert(repo)
+                reposByLowerName[r.name.lowercased(), default: []].insert(repo)
+            }
         }
         let watched = Set(snapshots.map { $0.repo.lowercased() })
         for s in seen where now.timeIntervalSince(s.lastSeen) < rememberRunnersFor && watched.contains(s.repo.lowercased()) {
-            reposByName[s.name, default: []].insert(s.repo.lowercased())
+            let repo = s.repo.lowercased()
+            reposByName[s.name, default: []].insert(repo)
+            reposByLowerName[s.name.lowercased(), default: []].insert(repo)
         }
         let sharedNames = Set(reposByName.filter { $0.value.count > 1 }.keys)
+        let sharedLowerNames = Set(reposByLowerName.filter { $0.value.count > 1 }.keys)
+        let normalizedDisabled = Set(disabled.map { $0.lowercased() })
+        var placedLogKeys = Set<String>()
+
+        func resolveLog(repo: String, name: String) -> (key: String?, status: LogStatus?, allowActivity: Bool) {
+            let qualified = RunnerKey.logKey(repo: repo, name: name)
+            if let status = logs[qualified] {
+                placedLogKeys.insert(qualified)
+                return (qualified, status, true)
+            }
+            if !sharedNames.contains(name), let status = logs[name] {
+                placedLogKeys.insert(name)
+                return (name, status, true)
+            }
+            return (nil, nil, false)
+        }
+
+        func isRunnerDisabled(repo: String, name: String) -> Bool {
+            let qualified = RunnerKey.disabledKey(repo: repo, name: name)
+            if normalizedDisabled.contains(qualified) { return true }
+            let lower = name.lowercased()
+            return !sharedLowerNames.contains(lower) && normalizedDisabled.contains(lower)
+        }
 
         for snap in snapshots {
             var running: [JobInfo] = []
@@ -272,26 +451,25 @@ enum StatusRules {
             var rows: [RunnerRow] = []
             let liveNames = Set(snap.runners.map(\.name))
             for r in snap.runners {
-                let log = logs[r.name]
-                // Log sources are keyed by runner name alone, so log activity can only vouch for a name that one
-                // watched repo uses.
+                let resolved = resolveLog(repo: snap.repo, name: r.name)
                 rows.append(RunnerRow(
                     repo: snap.repo, name: r.name, os: r.os, labels: r.labels.map(\.name),
-                    state: runnerState(status: r.status, busy: r.busy, holding: log?.holding,
-                                       disabled: disabled.contains(r.name.lowercased()),
-                                       activity: sharedNames.contains(r.name) ? nil : log?.activity, now: now),
-                    currentJob: running.first { $0.runnerName == r.name }, log: log, lastSeen: now))
+                    state: runnerState(status: r.status, busy: r.busy, holding: resolved.status?.holding,
+                                       disabled: isRunnerDisabled(repo: snap.repo, name: r.name),
+                                       activity: resolved.allowActivity ? resolved.status?.activity : nil, now: now),
+                    currentJob: running.first { $0.runnerName == r.name }, log: resolved.status, lastSeen: now,
+                    logKey: resolved.key))
             }
             // With an incomplete list, only remembered runners whose own log says they're holding or alive are shown,
             // so a failed or partial GitHub read neither hides them nor shows them as gone.
             let listComplete = snap.runnersOK && snap.runnersComplete
             for s in seen where s.repo.lowercased() == snap.repo.lowercased() && !liveNames.contains(s.name)
                 && now.timeIntervalSince(s.lastSeen) < rememberRunnersFor {
-                let log = logs[s.name]
+                let resolved = resolveLog(repo: snap.repo, name: s.name)
                 // An ephemeral runner is missing from the list for a few seconds while it registers again; its fresh
                 // log keeps it online meanwhile.
-                var state: RunnerState = log?.holding == true ? .holding : .notRegistered
-                if state == .notRegistered, !sharedNames.contains(s.name), let activity = log?.activity,
+                var state: RunnerState = resolved.status?.holding == true ? .holding : .notRegistered
+                if state == .notRegistered, resolved.allowActivity, let activity = resolved.status?.activity,
                    isFresh(activity, now: now) {
                     state = activity.busy ? .busy : .idle
                 }
@@ -300,7 +478,7 @@ enum StatusRules {
                     repo: snap.repo, name: s.name, os: s.os, labels: s.labels, state: state,
                     // Only a runner its log says is running a job shows GitHub's running job for its name.
                     currentJob: state == .busy ? running.first { $0.runnerName == s.name } : nil,
-                    log: log, lastSeen: s.lastSeen))
+                    log: resolved.status, lastSeen: s.lastSeen, logKey: resolved.key))
             }
 
             // A job is self-hosted if it asks for it, or a known self-hosted runner here (live or remembered) has every
@@ -350,9 +528,8 @@ enum StatusRules {
             }
         }
 
-        // A runner whose log says it's holding but that no repo lists (deregistered, or GitHub unreadable) still alarms.
-        let shown = Set(dash.lanes.flatMap { $0.runners.map(\.name) })
-        dash.unplacedHolds = logs.filter { $0.value.holding == true && !shown.contains($0.key) }.keys.sorted()
+        // A runner whose log says it's holding but that no repo lists (deregistered, ambiguous legacy name, or GitHub unreadable) still alarms.
+        dash.unplacedHolds = logs.filter { $0.value.holding == true && !placedLogKeys.contains($0.key) }.keys.sorted()
 
         dash.running.sort { ($0.startedAt ?? $0.createdAt) < ($1.startedAt ?? $1.createdAt) }
         dash.queued.sort { $0.createdAt < $1.createdAt }
@@ -366,11 +543,12 @@ enum StatusRules {
 
         for lane in dash.lanes {
             for r in lane.runners where r.state == .holding {
-                raise(.red, "\(r.name) is holding after a failed cleanup")
+                let label = r.logKey.map(RunnerKey.displayName) ?? r.name
+                raise(.red, "\(label) is holding after a failed cleanup")
             }
         }
-        for name in dash.unplacedHolds {
-            raise(.red, "\(name) is holding after a failed cleanup (not in any runner list)")
+        for key in dash.unplacedHolds {
+            raise(.red, "\(RunnerKey.displayName(key)) is holding after a failed cleanup (not in any runner list)")
         }
         for (needs, count) in dash.stranded.sorted(by: { $0.key < $1.key }) {
             raise(.red, "\(count) queued for \(needs), no runner online that can take \(count == 1 ? "it" : "them")")

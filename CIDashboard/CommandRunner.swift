@@ -28,13 +28,25 @@ struct ProcessRunner: CommandRunning {
     /// `SendEnv` line in the user's ssh config can't pass a GitHub token or other secret to a runner host.
     static let sshEnvironmentNames: Set<String> = ["HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TMPDIR", "LANG"]
 
+    /// What gh may see of the app's environment: user/config paths, documented GitHub CLI auth/host settings,
+    /// locale, and standard proxy/TLS variables. Unrelated secrets in the parent environment are omitted.
+    static let ghEnvironmentNames: Set<String> = [
+        "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GH_HOST", "GH_CONFIG_DIR", "GH_DEBUG",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ]
+
     static func environment(for executable: String, inherited: [String: String]) -> [String: String] {
         if (executable as NSString).lastPathComponent == "ssh" {
             var env = inherited.filter { sshEnvironmentNames.contains($0.key) }
             env["PATH"] = searchPath
             return env
         }
-        var env = inherited
+        var env = inherited.filter { ghEnvironmentNames.contains($0.key) }
         env["PATH"] = searchPath
         env["GH_PROMPT_DISABLED"] = "1"
         env["NO_COLOR"] = "1"
@@ -48,6 +60,7 @@ struct ProcessRunner: CommandRunning {
     }
 
     func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) async throws -> CommandResult {
+        try Task.checkCancellation()
         let state = RunState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

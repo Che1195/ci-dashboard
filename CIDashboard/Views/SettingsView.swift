@@ -111,8 +111,13 @@ private struct LogSettings: View {
                     ForEach(store.settings.logSources) { source in
                         VStack(alignment: .leading) {
                             Text(source.runnerName.isEmpty ? "New runner log" : source.runnerName)
-                            let flag = hasDraft(source) ? " · not saved" : (source.saveProblem != nil ? " · needs a fix" : "")
-                            Text((source.host.isEmpty ? "This Mac" : source.host) + flag)
+                            let ambiguous = store.ambiguousLogSources[source.id] != nil
+                            let flag = hasDraft(source) ? " · not saved"
+                                : (ambiguous ? " · pick repo" : (source.saveProblem != nil ? " · needs a fix" : ""))
+                            let target = [source.repo.isEmpty ? nil : source.repo,
+                                          source.host.isEmpty ? "This Mac" : source.host]
+                                .compactMap { $0 }.joined(separator: " · ")
+                            Text(target + flag)
                                 .font(.caption).foregroundStyle(flag.isEmpty ? Color.secondary : Color.orange)
                         }
                         .tag(source.id)
@@ -124,6 +129,7 @@ private struct LogSettings: View {
                         LogSourceEditor(
                             source: source,
                             draft: Binding(get: { drafts[id] ?? saved(id) ?? source }, set: { drafts[id] = $0 }),
+                            ambiguousRepos: store.ambiguousLogSources[id] ?? [],
                             save: {
                                 if let draft = drafts[id], let i = store.settings.logSources.firstIndex(where: { $0.id == id }) {
                                     store.settings.logSources[i] = draft
@@ -298,6 +304,7 @@ private struct HostEditor: View {
 private struct LogSourceEditor: View {
     let source: LogSource
     @Binding var draft: LogSource
+    var ambiguousRepos: [String] = []
     let save: () -> Void
     let revert: () -> Void
 
@@ -306,6 +313,18 @@ private struct LogSourceEditor: View {
         let changed = !draft.readsLike(source)
         Form {
             TextField("Runner name", text: $draft.runnerName, prompt: Text("exactly as GitHub shows it"))
+            TextField("Repo (optional)", text: $draft.repo, prompt: Text("owner/repo — needed if shared across repos"))
+            if !ambiguousRepos.isEmpty && draft.normalizedRepo.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Multiple repos have a runner named \(draft.runnerName). Choose which repo this log belongs to:")
+                        .font(.caption).foregroundStyle(.orange)
+                    HStack(spacing: 6) {
+                        ForEach(ambiguousRepos, id: \.self) { repo in
+                            Button(repo) { draft.repo = repo }.controlSize(.small)
+                        }
+                    }
+                }
+            }
             TextField("SSH host", text: $draft.host, prompt: Text("empty = this Mac, or user@host / hostname / IP"))
             Text("SSH reads no ~/.ssh/config and connects on default port 22: enter user@host, a hostname, or an IP directly, using a default key or ssh-agent and an already-trusted host key (e.g. ~/.ssh/known_hosts).")
                 .font(.caption).foregroundStyle(.secondary)
@@ -339,8 +358,11 @@ private struct GeneralSettings: View {
     /// The system's login-item state is the truth; this mirrors it.
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
+    /// Staged `gh` path edits: typing never activates or persists an executable until Save.
+    @State private var ghPathDraft = GHPathDraft(saved: "")
 
     var body: some View {
+        let ghProblem = ghPathDraft.saveProblem()
         Form {
             Toggle("Launch at login", isOn: Binding(
                 get: { loginStatus == .enabled || loginStatus == .requiresApproval },
@@ -371,15 +393,52 @@ private struct GeneralSettings: View {
             Picker("Refresh every", selection: $store.settings.refreshSeconds) {
                 ForEach(AppSettings.refreshChoices, id: \.self) { Text("\($0) seconds").tag($0) }
             }
-            TextField("gh path", text: $store.settings.ghPath, prompt: Text("found automatically"))
-            LabeledContent("gh in use", value: GHLocator.find(custom: store.settings.ghPath) ?? "not found")
+            TextField("gh path", text: $ghPathDraft.draft, prompt: Text("found automatically"))
+            LabeledContent("gh in use", value: ghPathDraft.effectiveExecutable() ?? "not found")
+            HStack {
+                if let ghProblem {
+                    Text(ghProblem).font(.caption).foregroundStyle(.red)
+                } else if ghPathDraft.isChanged {
+                    Text("Not saved").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Revert") { ghPathDraft.revert() }
+                    .disabled(!ghPathDraft.isChanged)
+                Button("Save") {
+                    if let committed = ghPathDraft.commit() {
+                        store.settings.ghPath = committed
+                    }
+                }
+                .disabled(!ghPathDraft.isChanged || ghProblem != nil)
+            }
+            if !store.ambiguousDisabledRunners.isEmpty {
+                Section("Disabled runners needing a repo") {
+                    ForEach(store.ambiguousDisabledRunners.keys.sorted(), id: \.self) { name in
+                        let repos = store.ambiguousDisabledRunners[name] ?? []
+                        HStack {
+                            Text(name).font(.callout.monospaced())
+                            Spacer()
+                            ForEach(repos, id: \.self) { repo in
+                                Button("Use \(repo)") { store.assignDisabledRunner(name, toRepo: repo) }
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
             Section {
                 Text("CI Dashboard only reads. It never cancels or re-runs jobs, and never changes runners or repo settings. It uses your signed-in GitHub CLI, so it holds no token of its own.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .onAppear { loginStatus = SMAppService.mainApp.status }
+        .onAppear {
+            loginStatus = SMAppService.mainApp.status
+            ghPathDraft.sync(saved: store.settings.ghPath)
+        }
+        .onChange(of: store.settings.ghPath) { _, newValue in
+            ghPathDraft.sync(saved: newValue)
+        }
         // Approving or removing the login item happens in System Settings: re-read it when you come back.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             loginStatus = SMAppService.mainApp.status
