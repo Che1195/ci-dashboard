@@ -36,8 +36,17 @@ struct DashboardView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 FleetBanner(store: store, overall: overall, compact: false)
+                if let snapshotError = store.snapshotError {
+                    Label(snapshotError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
                 if store.settings.repos.isEmpty { EmptyReposView() }
-                JobsSection(dashboard: store.dashboard, now: now, showRepo: multiRepo)
+                JobsSection(dashboard: store.dashboard, now: now, showRepo: multiRepo,
+                            allowedHosts: store.allowedLinkHosts)
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader(title: "Macs", count: store.hostStatuses.count,
                                   trailing: store.windowVisible ? "Health every 10 s" : nil)
@@ -61,7 +70,7 @@ struct DashboardView: View {
                     }
                 }
                 RecentRunsSection(runs: store.recentRuns, error: store.recentRunsError, now: now,
-                                  showRepo: multiRepo)
+                                  showRepo: multiRepo, allowedHosts: store.allowedLinkHosts)
                 footer
             }
             .padding(20)
@@ -92,6 +101,7 @@ struct JobsSection: View {
     let dashboard: Dashboard
     let now: Date
     let showRepo: Bool
+    var allowedHosts: Set<String> = GitHubLink.allowedHosts()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -104,13 +114,13 @@ struct JobsSection: View {
                         .padding(12)
                 }
                 ForEach(dashboard.running) { job in
-                    JobRow(job: job, now: now, running: true, showRepo: showRepo)
+                    JobRow(job: job, now: now, running: true, showRepo: showRepo, allowedHosts: allowedHosts)
                     if job.id != dashboard.running.last?.id || !dashboard.queued.isEmpty {
                         Divider().padding(.leading, 40)
                     }
                 }
                 ForEach(dashboard.queued) { job in
-                    JobRow(job: job, now: now, running: false, showRepo: showRepo)
+                    JobRow(job: job, now: now, running: false, showRepo: showRepo, allowedHosts: allowedHosts)
                     if job.id != dashboard.queued.last?.id { Divider().padding(.leading, 40) }
                 }
             }
@@ -124,55 +134,61 @@ struct JobRow: View {
     let now: Date
     let running: Bool
     let showRepo: Bool
+    var allowedHosts: Set<String> = GitHubLink.allowedHosts()
 
     var body: some View {
         let age = now.timeIntervalSince(running ? (job.startedAt ?? job.createdAt) : job.createdAt)
-        Button { openURL(job.url) } label: {
-            HStack(alignment: .center, spacing: 12) {
-                Group {
-                    if running {
-                        Image(systemName: "circle.dotted").symbolEffect(.rotate, options: .repeating).foregroundStyle(.blue)
-                    } else {
-                        Image(systemName: job.stranded ? "exclamationmark.circle.fill" : "hourglass")
-                            .foregroundStyle(JobText.queueColor(job, waited: age))
-                    }
-                }
-                .font(.body)
-                .frame(width: 18)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(job.name).font(.body.weight(.medium)).lineLimit(1)
-                    Text(JobText.context(job, showRepo: showRepo)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 12)
+        let validatedURL = GitHubLink.validatedURL(job.url, allowedHosts: allowedHosts)
+        let row = HStack(alignment: .center, spacing: 12) {
+            Group {
                 if running {
-                    if let step = JobText.step(job) {
-                        Text(step).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            .help(job.currentStep ?? "")
-                    }
-                    Pill(text: job.runnerName ?? "assigning…", color: .blue, systemImage: "cpu")
-                    Text(Format.duration(age))
-                        .font(.callout.monospacedDigit())
-                        .frame(minWidth: 64, alignment: .trailing)
+                    Image(systemName: "circle.dotted").symbolEffect(.rotate, options: .repeating).foregroundStyle(.blue)
                 } else {
-                    if job.stranded {
-                        Pill(text: "Stranded", color: .red, systemImage: "exclamationmark.triangle.fill")
-                            .help("No online runner carries every label this job asks for: \(StatusRules.requirement(job.labels))")
-                    } else if job.isSelfHosted {
-                        Text(StatusRules.requirement(job.labels)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Text("waiting \(Format.duration(age))")
-                        .font(.callout.monospacedDigit())
+                    Image(systemName: job.stranded ? "exclamationmark.circle.fill" : "hourglass")
                         .foregroundStyle(JobText.queueColor(job, waited: age))
-                        .frame(minWidth: 64, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
+            .font(.body)
+            .frame(width: 18)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(job.name).font(.body.weight(.medium)).lineLimit(1)
+                Text(JobText.context(job, showRepo: showRepo)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 12)
+            if running {
+                if let step = JobText.step(job) {
+                    Text(step).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .help(job.currentStep ?? "")
+                }
+                Pill(text: job.runnerName ?? "assigning…", color: .blue, systemImage: "cpu")
+                Text(Format.duration(age))
+                    .font(.callout.monospacedDigit())
+                    .frame(minWidth: 64, alignment: .trailing)
+            } else {
+                if job.stranded {
+                    Pill(text: "Stranded", color: .red, systemImage: "exclamationmark.triangle.fill")
+                        .help("No online runner carries every label this job asks for: \(StatusRules.requirement(job.labels))")
+                } else if job.isSelfHosted {
+                    Text(StatusRules.requirement(job.labels)).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Text("waiting \(Format.duration(age))")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(JobText.queueColor(job, waited: age))
+                    .frame(minWidth: 64, alignment: .trailing)
+            }
         }
-        .buttonStyle(.plain)
-        .help("Open this job on GitHub")
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+
+        if validatedURL != nil {
+            Button { openURL(job.url, allowedHosts: allowedHosts) } label: { row }
+                .buttonStyle(.plain)
+                .help("Open this job on GitHub")
+        } else {
+            row
+        }
     }
 }
 
@@ -304,10 +320,14 @@ struct RunnerList: View {
                     .padding(.horizontal, inset ? 12 : 0)
                     .contextMenu {
                         // A local display setting only: nothing on GitHub or the runner changes.
-                        if store.isDisabled(runner.name) {
-                            Button("Show \(runner.name) as offline again") { store.setDisabled(runner.name, false) }
+                        if store.isDisabled(repo: runner.repo, name: runner.name) {
+                            Button("Show \(runner.name) as offline again") {
+                                store.setDisabled(repo: runner.repo, name: runner.name, false)
+                            }
                         } else {
-                            Button("Mark \(runner.name) as disabled on purpose") { store.setDisabled(runner.name, true) }
+                            Button("Mark \(runner.name) as disabled on purpose") {
+                                store.setDisabled(repo: runner.repo, name: runner.name, true)
+                            }
                         }
                     }
                 if runner.id != runners.last?.id { Divider().padding(.leading, inset ? 32 : 20) }
@@ -372,6 +392,7 @@ struct RecentRunsSection: View {
     let error: String?
     let now: Date
     let showRepo: Bool
+    var allowedHosts: Set<String> = GitHubLink.allowedHosts()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -387,7 +408,7 @@ struct RecentRunsSection: View {
                         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }
                 ForEach(runs) { run in
-                    RecentRunRow(run: run, now: now, showRepo: showRepo)
+                    RecentRunRow(run: run, now: now, showRepo: showRepo, allowedHosts: allowedHosts)
                     if run.id != runs.last?.id { Divider().padding(.leading, 40) }
                 }
             }
@@ -400,33 +421,39 @@ struct RecentRunRow: View {
     let run: CompletedRun
     let now: Date
     let showRepo: Bool
+    var allowedHosts: Set<String> = GitHubLink.allowedHosts()
 
     var body: some View {
-        Button { openURL(run.url) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: Self.icon(run.conclusion)).foregroundStyle(Self.color(run.conclusion))
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(run.title.isEmpty ? run.workflow : run.title).font(.callout.weight(.medium)).lineLimit(1)
-                    Text([showRepo ? run.repo : nil, run.workflow, run.branch.isEmpty ? nil : run.branch]
-                            .compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 12)
-                Pill(text: Self.label(run.conclusion), color: Self.color(run.conclusion))
-                Text(run.duration.map(Format.duration) ?? "—")
-                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    .frame(minWidth: 64, alignment: .trailing)
-                Text(FleetRules.relative(run.finishedAt, now: now))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
-                    .frame(minWidth: 56, alignment: .trailing)
+        let validatedURL = GitHubLink.validatedURL(run.url, allowedHosts: allowedHosts)
+        let row = HStack(spacing: 12) {
+            Image(systemName: Self.icon(run.conclusion)).foregroundStyle(Self.color(run.conclusion))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(run.title.isEmpty ? run.workflow : run.title).font(.callout.weight(.medium)).lineLimit(1)
+                Text([showRepo ? run.repo : nil, run.workflow, run.branch.isEmpty ? nil : run.branch]
+                        .compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
+            Spacer(minLength: 12)
+            Pill(text: Self.label(run.conclusion), color: Self.color(run.conclusion))
+            Text(run.duration.map(Format.duration) ?? "—")
+                .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(minWidth: 64, alignment: .trailing)
+            Text(FleetRules.relative(run.finishedAt, now: now))
+                .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                .frame(minWidth: 56, alignment: .trailing)
         }
-        .buttonStyle(.plain)
-        .help("Open this run on GitHub")
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+
+        if validatedURL != nil {
+            Button { openURL(run.url, allowedHosts: allowedHosts) } label: { row }
+                .buttonStyle(.plain)
+                .help("Open this run on GitHub")
+        } else {
+            row
+        }
     }
 
     static func label(_ c: String) -> String {

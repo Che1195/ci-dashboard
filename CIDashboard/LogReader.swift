@@ -25,10 +25,11 @@ enum LogReader {
          "tail -n \(lineCount + 1) -- \(shellQuote(path))"]
     }
 
-    /// One source per runner name: the first in the list wins, so a duplicate can't flip the result between polls.
+    /// One source per runner identity (`owner/repo/runner` when repo-qualified, else `runner`): the first in the
+    /// list wins, so a duplicate can't flip the result between polls while distinct repos sharing a runner name stay separate.
     static func uniqueSources(_ sources: [LogSource]) -> [LogSource] {
         var seen = Set<String>()
-        return sources.filter { !$0.runnerName.isEmpty && !$0.path.isEmpty && seen.insert($0.runnerName).inserted }
+        return sources.filter { !$0.runnerName.isEmpty && !$0.path.isEmpty && seen.insert($0.runnerKey).inserted }
     }
 
     static func shellQuote(_ s: String) -> String {
@@ -39,28 +40,43 @@ enum LogReader {
     static let readDeadline: TimeInterval = 9
     static let sshTimeout: TimeInterval = 5
 
-    static func readAll(_ sources: [LogSource], runner: CommandRunning) async -> [String: LogStatus] {
+    static func readAll(
+        _ sources: [LogSource],
+        runner: CommandRunning,
+        matcher: PatternMatching = BoundedRegexMatcher(),
+        matchBudget: TimeInterval = StatusRules.defaultMatchBudget
+    ) async -> [String: LogStatus] {
         await withTaskGroup(of: (String, LogStatus).self) { group in
             for source in uniqueSources(sources) {
-                group.addTask { (source.runnerName, await readWithDeadline(source, runner: runner)) }
+                group.addTask {
+                    (source.runnerKey,
+                     await readWithDeadline(source, runner: runner, matcher: matcher, matchBudget: matchBudget))
+                }
             }
             var out: [String: LogStatus] = [:]
-            for await (name, status) in group { out[name] = status }
+            for await (key, status) in group { out[key] = status }
             return out
         }
     }
 
-    /// Reads still running, keyed by source. A read the deadline gave up on keeps its slot until it really ends, so a
-    /// hung source never has more than one read outstanding however many refreshes pass.
+    /// Reads still running, keyed by source (including patterns so correcting a slow pattern recovers immediately).
+    /// A read the deadline gave up on keeps its slot until it really ends, so a hung source never has more than one
+    /// read outstanding however many refreshes pass.
     static let inFlight = InFlightSet()
 
     static func inFlightKey(_ source: LogSource) -> String {
-        [source.runnerName, source.host, source.path].joined(separator: "\u{0}")
+        [source.normalizedRepo, source.runnerName, source.host, source.path, source.holdPattern, source.clearPattern]
+            .joined(separator: "\u{0}")
     }
 
     /// Races the read against the deadline without waiting for a read that never returns.
-    static func readWithDeadline(_ source: LogSource, runner: CommandRunning,
-                                 deadline: TimeInterval = readDeadline) async -> LogStatus {
+    static func readWithDeadline(
+        _ source: LogSource,
+        runner: CommandRunning,
+        deadline: TimeInterval = readDeadline,
+        matcher: PatternMatching = BoundedRegexMatcher(),
+        matchBudget: TimeInterval = StatusRules.defaultMatchBudget
+    ) async -> LogStatus {
         let key = inFlightKey(source)
         guard inFlight.insert(key) else {
             return LogStatus(holding: nil, lastLine: nil, error: "previous log read still running")
@@ -68,7 +84,7 @@ enum LogReader {
         return await withCheckedContinuation { continuation in
             let once = ResumeOnce(continuation)
             Task.detached {
-                let status = await read(source, runner: runner)
+                let status = await read(source, runner: runner, matcher: matcher, matchBudget: matchBudget)
                 inFlight.remove(key)
                 once.resume(status)
             }
@@ -78,7 +94,12 @@ enum LogReader {
         }
     }
 
-    static func read(_ source: LogSource, runner: CommandRunning) async -> LogStatus {
+    static func read(
+        _ source: LogSource,
+        runner: CommandRunning,
+        matcher: PatternMatching = BoundedRegexMatcher(),
+        matchBudget: TimeInterval = StatusRules.defaultMatchBudget
+    ) async -> LogStatus {
         let result: TailResult
         do {
             result = try await tail(source, runner: runner)
@@ -86,11 +107,20 @@ enum LogReader {
             return LogStatus(holding: nil, lastLine: nil, error: error.localizedDescription)
         }
         let nonEmpty = result.lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let holding = StatusRules.isHolding(
-            lines: nonEmpty, holdPattern: source.holdPattern, clearPattern: source.clearPattern)
+        let evaluation = StatusRules.evaluateHolding(
+            lines: nonEmpty, holdPattern: source.holdPattern, clearPattern: source.clearPattern,
+            budget: matchBudget, matcher: matcher)
+        let holding = evaluation.holdingBool
         // The lines read are the file's latest whole lines, so the latest marker among them is decisive even if the
-        // read stopped short of 200 lines. Only "no marker found" is uncertain then: say so on the row.
-        let note = (!result.complete && holding == nil) ? "only part of the last \(lineCount) lines could be read" : nil
+        // read stopped short of 200 lines. Only "no marker found" or over-budget matching is uncertain then: say so.
+        let note: String?
+        if evaluation == .overBudget {
+            note = "log pattern matching exceeded its work budget"
+        } else if !result.complete && holding == nil {
+            note = "only part of the last \(lineCount) lines could be read"
+        } else {
+            note = nil
+        }
         return LogStatus(holding: holding, lastLine: nonEmpty.last.map { String($0.prefix(160)) }, error: note,
                          activity: StatusRules.latestActivity(lines: nonEmpty))
     }

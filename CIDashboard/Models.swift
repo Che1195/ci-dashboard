@@ -66,13 +66,18 @@ struct APIRepo: Decodable, Sendable {
     let archived: Bool?
 }
 
-struct APIRateLimit: Decodable, Sendable {
-    struct Resources: Decodable, Sendable { let core: Core }
-    struct Core: Decodable, Sendable { let limit: Int; let remaining: Int; let reset: Int }
+struct APIRateLimit: Decodable, Sendable, Equatable {
+    struct Resources: Decodable, Sendable, Equatable { let core: Core }
+    struct Core: Decodable, Sendable, Equatable { let limit: Int; let remaining: Int; let reset: Int }
     let resources: Resources
 }
 
 // MARK: - What the app shows
+
+struct RateLimitNotice: Sendable, Equatable {
+    let retryAfter: TimeInterval?
+    let message: String
+}
 
 /// One repo's raw state at a refresh.
 struct RepoSnapshot: Sendable {
@@ -81,6 +86,8 @@ struct RepoSnapshot: Sendable {
     /// Runs that are queued, waiting or in progress, with their jobs (nil when the jobs couldn't be read).
     var runs: [(run: APIRun, jobs: [APIJob]?)] = []
     var error: String?
+    /// Non-nil when any request for this repo hit a GitHub primary or secondary rate limit.
+    var rateLimited: RateLimitNotice?
     /// The runner list was read. Without it, remembered runners and new sightings are left alone.
     var runnersOK = true
     /// Every registered runner is in `runners` (not cut off by paging), so a missing one really is missing.
@@ -158,6 +165,40 @@ struct RunnerRow: Identifiable, Sendable, Equatable {
     let currentJob: JobInfo?
     let log: LogStatus?
     let lastSeen: Date?
+    /// The canonical log key (`owner/repo/name` or legacy `name`) that supplied `log`, if any.
+    var logKey: String? = nil
+}
+
+/// Repo-qualified runner identity helpers so same-name runners in different repos stay distinct.
+enum RunnerKey {
+    /// Canonical key for logs, confirmed holds, and hold alerts. Repo is lowercased; runner name preserves case.
+    static func logKey(repo: String, name: String) -> String {
+        let r = repo.trimmingCharacters(in: .whitespaces).lowercased()
+        return r.isEmpty ? name : "\(r)/\(name)"
+    }
+
+    /// Canonical key for disabled-runner marks (repo and runner name are both lowercased).
+    static func disabledKey(repo: String, name: String) -> String {
+        let r = repo.trimmingCharacters(in: .whitespaces).lowercased()
+        let n = name.lowercased()
+        return r.isEmpty ? n : "\(r)/\(n)"
+    }
+
+    /// Splits a qualified `owner/repo/name` key into `(repo, name)`, or `(nil, key)` for legacy name-only keys.
+    static func parse(_ key: String) -> (repo: String?, name: String) {
+        let parts = key.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return (nil, key) }
+        let candidateRepo = "\(parts[0])/\(parts[1])"
+        guard AppSettings.normalizeRepo(candidateRepo) != nil, !parts[2].isEmpty else { return (nil, key) }
+        return (candidateRepo.lowercased(), String(parts[2]))
+    }
+
+    /// Human-readable label for a hold key (`mac (o/a)` when repo-qualified, `mac` when unqualified).
+    static func displayName(_ key: String) -> String {
+        let parsed = parse(key)
+        if let repo = parsed.repo { return "\(parsed.name) (\(repo))" }
+        return parsed.name
+    }
 }
 
 struct Lane: Identifiable, Sendable, Equatable {

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
@@ -117,23 +118,136 @@ enum StatusIcon {
     }
 }
 
-/// `--snapshot-to <file.png>`: after the first live refresh, save a picture of the dashboard window (the app's own
-/// window, so no screen-recording permission is needed). Used to verify the app with real data.
+enum SnapshotError: Error, LocalizedError, Equatable {
+    case alreadyExists(String)
+    case captureFailed
+    case writeFailed(path: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyExists(let path):
+            "Snapshot export refused to replace existing file: \(path) (pass --snapshot-overwrite to replace)."
+        case .captureFailed:
+            "Snapshot export couldn't capture the dashboard window."
+        case .writeFailed(let path, let reason):
+            "Snapshot export failed for \(path): \(reason)"
+        }
+    }
+}
+
+/// `--snapshot-to <file.png>`: after the first live refresh, save a picture of the dashboard window once per launch
+/// (the app's own window, so no screen-recording permission is needed). Uses atomic exclusive creation unless
+/// `--snapshot-overwrite` is also passed, and reports any failure visibly.
 @MainActor
-enum Snapshotter {
-    static func runIfRequested(store: DashboardStore) async {
-        let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "--snapshot-to"), i + 1 < args.count else { return }
-        let path = args[i + 1]
+final class SnapshotExporter {
+    struct Request: Equatable, Sendable {
+        let path: String
+        let overwrite: Bool
+    }
+
+    private(set) var hasAttempted = false
+    private(set) var lastOutcome: Result<String, SnapshotError>?
+    private var inFlight = false
+
+    static func request(from arguments: [String]) -> Request? {
+        guard let i = arguments.firstIndex(of: "--snapshot-to"), i + 1 < arguments.count else { return nil }
+        let path = arguments[i + 1]
+        guard !path.isEmpty else { return nil }
+        return Request(path: path, overwrite: arguments.contains("--snapshot-overwrite"))
+    }
+
+    static func write(_ data: Data, to path: String, overwrite: Bool = false) throws {
+        let flags: Int32 = overwrite
+            ? (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
+            : (O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)
+        let fd = open(path, flags, 0o644)
+        if fd < 0 {
+            let err = errno
+            if !overwrite && err == EEXIST {
+                throw SnapshotError.alreadyExists(path)
+            }
+            throw SnapshotError.writeFailed(path: path, reason: String(cString: strerror(err)))
+        }
+        defer { close(fd) }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw SnapshotError.writeFailed(path: path, reason: String(cString: strerror(errno)))
+                }
+                written += n
+            }
+        }
+    }
+
+    @discardableResult
+    func runIfRequested(
+        store: DashboardStore,
+        arguments: [String] = CommandLine.arguments,
+        settleDelay: Duration = .seconds(1.5),
+        capture: (() -> Data?)? = nil,
+        reportError: (String) -> Void = { message in
+            FileHandle.standardError.write(Data((message + "\n").utf8))
+        }
+    ) async -> Result<String, SnapshotError>? {
+        guard let req = Self.request(from: arguments) else { return nil }
+        guard !hasAttempted, !inFlight else { return lastOutcome }
+        inFlight = true
+        defer { inFlight = false }
         // Wait for the first refresh attempt (failed ones count, so a missing gh still produces a picture).
         while store.refreshAttempts == 0 {
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return nil }
         }
-        do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+        if settleDelay > .zero {
+            do { try await Task.sleep(for: settleDelay) } catch { return nil }
+        }
+        hasAttempted = true
+        guard let data = (capture ?? Self.captureDashboardWindow)() else {
+            let error = SnapshotError.captureFailed
+            lastOutcome = .failure(error)
+            let message = error.localizedDescription
+            store.snapshotError = message
+            reportError(message)
+            return lastOutcome
+        }
+        do {
+            try Self.write(data, to: req.path, overwrite: req.overwrite)
+            store.snapshotError = nil
+            lastOutcome = .success(req.path)
+            return lastOutcome
+        } catch let error as SnapshotError {
+            lastOutcome = .failure(error)
+            let message = error.localizedDescription
+            store.snapshotError = message
+            reportError(message)
+            return lastOutcome
+        } catch {
+            let wrapped = SnapshotError.writeFailed(path: req.path, reason: error.localizedDescription)
+            lastOutcome = .failure(wrapped)
+            let message = wrapped.localizedDescription
+            store.snapshotError = message
+            reportError(message)
+            return lastOutcome
+        }
+    }
+
+    private static func captureDashboardWindow() -> Data? {
         guard let window = NSApp.windows.first(where: { $0.identifier?.rawValue.contains("dashboard") == true || $0.title == "CI Dashboard" }),
               let view = window.contentView?.superview ?? window.contentView,
-              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        return rep.representation(using: .png, properties: [:])
+    }
+}
+
+@MainActor
+enum Snapshotter {
+    static let shared = SnapshotExporter()
+
+    static func runIfRequested(store: DashboardStore) async {
+        _ = await shared.runIfRequested(store: store)
     }
 }

@@ -5,6 +5,8 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
     static let defaultClear = "cleanup succeeded|waiting for a job|Running job|Listening for Jobs"
 
     var id = UUID()
+    /// Optional `owner/repo` qualifying this runner when multiple repos share a runner name.
+    var repo = ""
     /// The runner's name exactly as GitHub shows it.
     var runnerName = ""
     /// Empty = a file on this Mac; otherwise a direct SSH target (`user@host`, hostname or IP; `~/.ssh/config` is not read).
@@ -18,6 +20,7 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        repo = try c.decodeIfPresent(String.self, forKey: .repo) ?? ""
         runnerName = try c.decodeIfPresent(String.self, forKey: .runnerName) ?? ""
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
@@ -25,8 +28,20 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
         clearPattern = try c.decodeIfPresent(String.self, forKey: .clearPattern) ?? Self.defaultClear
     }
 
+    var normalizedRepo: String {
+        let trimmed = repo.trimmingCharacters(in: .whitespaces)
+        return (AppSettings.normalizeRepo(trimmed) ?? trimmed).lowercased()
+    }
+
+    /// Canonical identity key for this source (`owner/repo/runner` when repo-qualified, else `runner`).
+    var runnerKey: String { RunnerKey.logKey(repo: normalizedRepo, name: runnerName) }
+
     /// Why this source can't be saved as it stands, or nil.
     var saveProblem: String? {
+        let trimmedRepo = repo.trimmingCharacters(in: .whitespaces)
+        if !trimmedRepo.isEmpty && AppSettings.normalizeRepo(trimmedRepo) == nil {
+            return "Repo must be empty or use the form owner/repo."
+        }
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
         if !trimmedHost.isEmpty {
             if !TelemetryReader.isSafeHost(trimmedHost) {
@@ -46,7 +61,8 @@ struct LogSource: Codable, Hashable, Identifiable, Sendable {
         // Host, path and patterns by their bytes: two spellings Swift calls equal (é composed or not) can be
         // different files, and a pattern matches only the spelling it was written in.
         func same(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
-        return runnerName == other.runnerName && same(host, other.host) && same(path, other.path)
+        return normalizedRepo == other.normalizedRepo && runnerName == other.runnerName
+            && same(host, other.host) && same(path, other.path)
             && same(holdPattern, other.holdPattern) && same(clearPattern, other.clearPattern)
     }
 }
@@ -106,6 +122,47 @@ struct AppSettings: Codable, Equatable, Sendable {
         guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) })
         else { return nil }
         return t
+    }
+}
+
+/// Staged editor state for the custom GitHub CLI (`gh`) path: typing never activates an executable until Save.
+struct GHPathDraft: Equatable, Sendable {
+    var saved: String
+    var draft: String
+
+    init(saved: String) {
+        self.saved = saved
+        self.draft = saved
+    }
+
+    var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isChanged: Bool { trimmedDraft != saved.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The executable the app will actually invoke right now (always based on `saved`, never `draft`).
+    func effectiveExecutable(isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)) -> String? {
+        GHLocator.find(custom: saved, isExecutable: isExecutable)
+    }
+
+    /// Why `draft` cannot be saved, or nil when saving is allowed (empty = auto-detect is always allowed).
+    func saveProblem(isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)) -> String? {
+        guard !trimmedDraft.isEmpty else { return nil }
+        return isExecutable(trimmedDraft) ? nil : "Not an executable file."
+    }
+
+    mutating func commit(isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)) -> String? {
+        guard isChanged, saveProblem(isExecutable: isExecutable) == nil else { return nil }
+        saved = trimmedDraft
+        draft = trimmedDraft
+        return saved
+    }
+
+    mutating func revert() {
+        draft = saved
+    }
+
+    mutating func sync(saved newSaved: String) {
+        saved = newSaved
+        draft = newSaved
     }
 }
 

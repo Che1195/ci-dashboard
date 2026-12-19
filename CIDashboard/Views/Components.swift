@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Opening a page in the browser is read-only.
-func openURL(_ string: String?) {
-    if let string, let url = URL(string: string), ["https", "http"].contains(url.scheme) { NSWorkspace.shared.open(url) }
+/// Opening a page in the browser is read-only; only HTTPS URLs on approved GitHub hosts are passed to macOS.
+@discardableResult
+func openURL(_ string: String?, allowedHosts: Set<String> = GitHubLink.allowedHosts(),
+             opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+    GitHubLink.open(string, allowedHosts: allowedHosts, opener: opener)
 }
 
 extension OverallLevel {

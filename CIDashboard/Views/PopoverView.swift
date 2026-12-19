@@ -58,7 +58,9 @@ struct PopoverView: View {
             if d.running.isEmpty {
                 Text("Nothing running.").font(.callout).foregroundStyle(.secondary)
             }
-            ForEach(d.running.prefix(6)) { job in CompactJobRow(job: job, now: now, running: true, showRepo: multiRepo) }
+            ForEach(d.running.prefix(6)) { job in
+                CompactJobRow(job: job, now: now, running: true, showRepo: multiRepo, allowedHosts: store.allowedLinkHosts)
+            }
             if d.running.count > 6 { more(d.running.count - 6) }
         }
         VStack(alignment: .leading, spacing: 6) {
@@ -66,7 +68,9 @@ struct PopoverView: View {
             if d.queued.isEmpty {
                 Text("Nothing waiting.").font(.callout).foregroundStyle(.secondary)
             }
-            ForEach(d.queued.prefix(6)) { job in CompactJobRow(job: job, now: now, running: false, showRepo: multiRepo) }
+            ForEach(d.queued.prefix(6)) { job in
+                CompactJobRow(job: job, now: now, running: false, showRepo: multiRepo, allowedHosts: store.allowedLinkHosts)
+            }
             if d.queued.count > 6 { more(d.queued.count - 6) }
         }
     }
@@ -194,8 +198,18 @@ struct FleetBanner: View {
         let d = store.dashboard
         let online = d.lanes.flatMap(\.runners).filter { [.busy, .idle].contains($0.state) }.count
         var parts = ["\(d.running.count) running", "\(d.queued.count) queued", "\(online) online"]
-        if let last = store.lastRefresh {
+        if let gh = store.lastGitHubRefresh {
+            if let log = store.lastLogRefresh, abs(log.timeIntervalSince(gh)) >= 10 {
+                parts.append("GitHub \(gh.formatted(date: .omitted, time: .shortened))")
+                parts.append("logs \(log.formatted(date: .omitted, time: .shortened))")
+            } else {
+                parts.append("updated \(gh.formatted(date: .omitted, time: .shortened))")
+            }
+        } else if let last = store.lastRefresh {
             parts.append("updated \(last.formatted(date: .omitted, time: .shortened))")
+        } else if let log = store.lastLogRefresh {
+            parts.append("logs \(log.formatted(date: .omitted, time: .shortened))")
+            if !store.settings.repos.isEmpty { parts.append("GitHub pending") }
         }
         return parts.joined(separator: " · ")
     }
@@ -261,31 +275,37 @@ struct CompactJobRow: View {
     let now: Date
     let running: Bool
     let showRepo: Bool
+    var allowedHosts: Set<String> = GitHubLink.allowedHosts()
 
     var body: some View {
-        Button { openURL(job.url) } label: {
-            HStack(spacing: 8) {
-                if running {
-                    Image(systemName: "circle.dotted").symbolEffect(.rotate, options: .repeating)
-                        .foregroundStyle(.blue).frame(width: 14)
-                } else {
-                    Image(systemName: job.stranded ? "exclamationmark.circle" : "hourglass")
-                        .foregroundStyle(JobText.queueColor(job, waited: waited)).frame(width: 14)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(job.name).font(.callout.weight(.medium)).lineLimit(1)
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 6)
-                Text(Format.duration(waited))
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(running ? Color.primary : JobText.queueColor(job, waited: waited))
+        let validatedURL = GitHubLink.validatedURL(job.url, allowedHosts: allowedHosts)
+        let row = HStack(spacing: 8) {
+            if running {
+                Image(systemName: "circle.dotted").symbolEffect(.rotate, options: .repeating)
+                    .foregroundStyle(.blue).frame(width: 14)
+            } else {
+                Image(systemName: job.stranded ? "exclamationmark.circle" : "hourglass")
+                    .foregroundStyle(JobText.queueColor(job, waited: waited)).frame(width: 14)
             }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 1) {
+                Text(job.name).font(.callout.weight(.medium)).lineLimit(1)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Text(Format.duration(waited))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(running ? Color.primary : JobText.queueColor(job, waited: waited))
         }
-        .buttonStyle(.plain)
-        .help("Open this job on GitHub")
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+
+        if validatedURL != nil {
+            Button { openURL(job.url, allowedHosts: allowedHosts) } label: { row }
+                .buttonStyle(.plain)
+                .help("Open this job on GitHub")
+        } else {
+            row
+        }
     }
 
     private var waited: TimeInterval { now.timeIntervalSince(running ? (job.startedAt ?? job.createdAt) : job.createdAt) }
